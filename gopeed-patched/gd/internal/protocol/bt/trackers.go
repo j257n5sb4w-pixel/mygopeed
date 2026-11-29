@@ -19,6 +19,13 @@ const maxTrackerSubscriptionSize = 2 << 20
 // maxTrackerSubscribeSources bounds how many subscriptions one config may hold.
 const maxTrackerSubscribeSources = 64
 
+// maxTrackersPerTorrent caps how many trackers are attached to a single
+// torrent. Every tracker runs its own announce loop, and the merged
+// subscription lists reach a couple hundred entries; on a small ARM box that
+// is enough UDP announce traffic to keep a core busy. DHT and PEX find peers
+// just as well, so the first few dozen trackers are plenty.
+const maxTrackersPerTorrent = 48
+
 func defaultTrackerSubscribeURLs() []string {
 	return []string{
 		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
@@ -242,7 +249,9 @@ func updateTrackers(ctx context.Context, host fetcher.ProtocolHost, source fetch
 }
 
 // applyTrackers appends newly discovered trackers to every active non-private
-// torrent. Private torrents never receive external trackers.
+// torrent. Private torrents never receive external trackers. The list is capped
+// like addTorrent does, otherwise a refresh would push the full merged
+// subscription list onto torrents that were created with only a few.
 func applyTrackers(trackers []string) {
 	if len(trackers) == 0 {
 		return
@@ -251,6 +260,9 @@ func applyTrackers(trackers []string) {
 	defer lock.Unlock()
 	if client == nil {
 		return
+	}
+	if len(trackers) > maxTrackersPerTorrent {
+		trackers = trackers[:maxTrackersPerTorrent]
 	}
 	announce := make([][]string, 0, len(trackers))
 	for _, tracker := range trackers {

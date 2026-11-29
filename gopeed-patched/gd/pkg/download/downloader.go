@@ -297,7 +297,17 @@ func (d *Downloader) Setup() error {
 					func() {
 						task.statusLock.Lock()
 						defer task.statusLock.Unlock()
-						if task.Status != base.DownloadStatusRunning && !task.Uploading {
+						// Uploading is a fetcher capability flag, not live state,
+						// so a paused BT task still has it set. Skip every state
+						// that is not actively transferring, otherwise a paused
+						// torrent keeps being sampled (and keeps seeding).
+						switch task.Status {
+						case base.DownloadStatusRunning:
+						case base.DownloadStatusDone:
+							if !task.Uploading {
+								return
+							}
+						default:
 							return
 						}
 						// check if task is deleted
@@ -325,11 +335,11 @@ func (d *Downloader) Setup() error {
 						}
 						d.emit(EventKeyProgress, task)
 
-						// Stats are pulled on the same cadence as speed so
-						// fetchers stay storage-agnostic. Runtime is refreshed
-						// in memory every tick, while only a changed durable
-						// Snapshot reaches bucketTaskStats.
-						if err := d.captureTaskStats(task, true, false); err != nil {
+						// Stats are sampled on a much slower cadence than the
+						// speed counters: a protocol Stats() call can walk every
+						// peer and rebuild a full piece bitset, which is too
+						// expensive to run on every tick on small ARM boards.
+						if err := d.captureTaskStatsThrottled(task); err != nil {
 							d.Logger.Warn().Err(err).Msgf("persist task stats failed, task id: %s", task.ID)
 						}
 
@@ -1659,6 +1669,11 @@ func (d *Downloader) doStart(task *Task) (err error) {
 			d.Logger.Error().Stack().Err(err).Msgf("restore fetcher failed, task id: %s", task.ID)
 			return
 		}
+		// Pausing clears Uploading (a paused BT task no longer seeds), so
+		// re-derive it from the fetcher capability when the task starts again.
+		if task.fetcher != nil {
+			_, task.Uploading = task.fetcher.(fetcher.Uploader)
+		}
 		needCreate = !task.IsCreated
 		task.updateStatus(base.DownloadStatusRunning)
 
@@ -1760,6 +1775,11 @@ func (d *Downloader) doPause(task *Task) (err error) {
 				return err
 			}
 		}
+		// Pause stops seeding as well (the BT fetcher disallows data upload), so
+		// clear the flag. Otherwise the panel keeps showing an upload rate and
+		// the speed loop keeps sampling a task that is not transferring.
+		task.Uploading = false
+		task.Progress.UploadSpeed = 0
 		if task.fetcherManager != nil && task.fetcher != nil {
 			if err := d.saveTask(task); err != nil {
 				return err

@@ -17,7 +17,7 @@
 | **代理只管 HTTP**（2026-11-14） | `pkg/base/model.go`、`pkg/download/downloader.go` | `proxy.mode` = `off`/`all`/`partial` + `proxy.keywords[]`；只有 http 协议拿到代理函数，BT 永远直连；partial 模式按请求 URL 子串匹配，命中才走代理 |
 | **移除 ed2k 协议**（2026-11-14） | 删除 `internal/protocol/ed2k/`、`pkg/protocol/ed2k/`；`pkg/download/model.go`、`go.mod` | ed2k 全链路删掉（FetcherManager 只留 http/bt、goed2k 依赖移除），`ed2k://` 链接统一报 `unsupported protocol` |
 
-完整 diff 一次打全：**`local-patches.patch`**（共 **43 个文件**：**22 个新增、17 个改动、4 个删除**（ed2k 两个目录）；5486 行；`patch -p1 --remove-empty-files` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
+完整 diff 一次打全：**`local-patches.patch`**（共 **43 个文件**：**22 个新增、17 个改动、4 个删除**（ed2k 两个目录）；5615 行；`patch -p1 --remove-empty-files` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
 
 > **2026-11-14 合并说明**：另一个 agent 曾用「官方 1.9.3 + 做种清理」重编了一版覆盖线上，把这里的改名 / 路径映射 / 密码表 / 延迟删包全丢了。现在两边已经合并回一份源码树（就是本目录 `gd/`），线上二进制 `1.9.3-local` 同时带全部七类改动，编译命令见下。
 
@@ -413,6 +413,95 @@ POST /api/v1/protocols/bt/jobs/update-trackers/trigger   （同步等任务跑�
 - 协议 job 失败退避 `1min × 2^(failures-1)`，上限 64 分钟；状态存 `protocol_jobs` bucket。
 - **面板注意**：这个 trigger 端点后端是**同步**的，`client.go` 里走的是 `c.slow`（120 秒超时），
   走默认的 20 秒 `c.http` 必然 `context deadline exceeded`（真踩过）。
+
+## BT 性能修复（`1.9.3-local` 第二版）
+
+部署到 OrangePi Zero3（4 核 A53、969 MB 内存、单核 1.2 GHz）后实测「BT 下不动、CPU 长期 100%+、暂停了还在上传」，
+定位到三处问题，都出在**回移 2.0 统计能力时沿用了上游的采样节奏**，在 ARM 小板上放大了。
+
+### 1. `Pause()` 只停下载不停上传
+
+```go
+// internal/protocol/bt/fetcher.go
+func (f *Fetcher) Pause() (err error) {
+    f.torrent.DisallowDataDownload()
+    f.torrent.DisallowDataUpload()   // 新增
+    return
+}
+```
+
+`Start()` 里对应补 `AllowDataUpload()` —— 否则暂停过的种子再继续，永远不再给别的 peer 传数据直到重启。
+
+`pkg/download/downloader.go` 的 `doPause` 里还要清 `task.Uploading` 和 `task.Progress.UploadSpeed`：
+`Uploading` 只在 `doCreate` 时按 `f.(fetcher.Uploader)` 赋过一次，是**能力标记不是实时状态**，
+暂停后一直是 `true`；而速度 goroutine 的条件原来是 `Status != running && !Uploading` 才跳过，
+于是暂停的种子每 350ms 还被采样一次。改成按状态白名单：
+
+```go
+switch task.Status {
+case base.DownloadStatusRunning:
+case base.DownloadStatusDone:
+    if !task.Uploading { return }
+default:
+    return   // pause / error / wait 一律不采样
+}
+```
+
+`doStart` 重新按 fetcher 能力推导 `Uploading`，继续时才会恢复做种。
+
+实测：全部暂停后 30 秒上传增量 **0.00 MB**（修前 1.6–6.4 MB/s 持续在传）；恢复后 `uploading=true`。
+
+### 2. `Stats()` 采样太贵（CPU 打满主因）
+
+BT 的 `Stats()` 每次都要 `buildBTPieceMap`（遍历 `PieceStateRuns()` 全量 piece，700 MB 种子 1025 块）
+加 `buildBTPeers`（`PeerConns()` 逐条 `Stats()` + `PeerPieces()` + 建 roaring bitmap）。
+回移时把它挂在**速度 goroutine 的 350ms 节奏**上（2.0 上游也是这个节奏，但那是桌面级 CPU），
+单任务实测多 +20–25% 单核，5 个任务直接吃满 1.3 核。
+
+```go
+// pkg/download/task_stats.go
+const statsSampleInterval = 5 * time.Second      // 统计 5 秒一次
+func (d *Downloader) captureTaskStatsThrottled(task *Task) error  // 记住 statsSampledAt
+```
+
+速度/上传速率仍然 350ms 更新（走 `Progress()`，那是廉价的），只有协议统计降到 5 秒一次。
+`/tasks/{id}/stats` 这种按需端点仍是即时采样（`force` 语义不变）。
+
+### 3. tracker 数量按种子截断
+
+`trackerSubscribeUrls` 的 11 个源合并后实测 **381 条** tracker，`addTorrent` 全部 `AddTrackers` —— 
+每个 tracker 一个 announce 循环，SIGQUIT 抓到 **210 个 `tracker/udp` reader goroutine + 41 个 Mutex 等待**。
+
+```go
+// internal/protocol/bt/trackers.go
+const maxTrackersPerTorrent = 48
+```
+
+`addTorrent` 与 `applyTrackers`（订阅刷新后回灌）都截断到 48 条；顺序是**先种子自带 `extra.trackers`，再 `customTrackers`，最后订阅结果**，
+保证用户显式指定的源不会被截掉。DHT 与 PEX 仍然开着，找 peer 不受影响。
+
+实测（同一台机器、同一批种子）：
+
+| | CPU（单核占比） | BT 下行 |
+| --- | --- | --- |
+| 修前 5 个种子全跑 | 126% | 3–4 MB/s |
+| 修后 5 个种子全跑 | 21.7% | 3.7 MB/s |
+| 修后全部暂停 | 7.7% | — |
+| 修后单个热门种子 | 6.8% | 5.7 MB/s，264 MB / 60 秒下完 |
+
+- 热门种子（Big Buck Bunny，276 MB）单独跑：t+15s 到 2.2 MB/s、t+60s **done**，`seeders` 39–44，`cpu 6.8%`。
+- HTTP 不受影响：aliyun 的 `Packages.xz`（9.6 MB）8 秒内 `done`、9.17 MB/s。
+
+### 诊断时排除的两项
+
+- **CIFS `short write` 刷屏不是故障**。journald 里 `finished hashing piece ... correct=true failedPeers=map[] err="short write"`
+  全部 `correct=true`，来自 anacrolix `storage/file-piece.go` 的 `limitWriter`：稀疏文件读到 `SEEK_DATA` 返回 `ENXIO` 时按 `io.ErrShortWrite` 处理，
+  属于 `#3` 之后的良性告警。对照实验（1 MiB pwrite×4、`dd bs=4M` 84 MB/s、`bs=128K` 68 MB/s、128 MiB 预分配后 300 次随机 offset pwrite）
+  **short=0**，写入链路没问题。
+- **反复重启暂无定论**。采样到 `boot_id` 变化、`/proc/uptime` 归零，但温度 39–41 ℃、内存 969 MB 有富余、swap 未用、`pstore` 为空、
+  没有持久化 journal（`/var/log/journal` 不存在，重启前的日志全丢）。`dmesg` 里只有 `sunxi-wdt ... timeout=16 sec, nowayout=0`，
+  而 systemd 没配 `RuntimeWatchdogSec`（没有进程喂狗）。怀疑供电或 CIFS 卡死触发硬复位，
+  这一版二进制部署后连续运行 40 分钟以上未再重启，先观察。
 
 ## 面板对应位置
 

@@ -644,7 +644,25 @@
  	cfg.HTTPProxy = f.ctl.GetProxy(f.meta.Req.Proxy)
  	dnsResolver := &DnsCacheResolver{RefreshTimeout: 5 * time.Minute}
  	cfg.TrackerDialContext = dnsResolver.DialContext
-@@ -142,13 +147,42 @@
+@@ -131,24 +136,60 @@
+ 		}
+ 	}
+ 	f.torrent.AllowDataDownload()
++	// Resume must undo the upload restriction Pause() applies, otherwise a
++	// paused-then-resumed torrent never serves data again until a restart.
++	f.torrent.AllowDataUpload()
+ 	return
+ }
+ 
+ func (f *Fetcher) Pause() (err error) {
+ 	f.torrent.DisallowDataDownload()
++	// Without this the torrent keeps seeding after the user pauses it: the task
++	// shows "pause" in the UI while uploads keep flowing, and the downloader
++	// keeps sampling stats for it (Uploading stays true), which pins a core.
++	f.torrent.DisallowDataUpload()
+ 	return
+ }
+ 
  func (f *Fetcher) Close() (err error) {
  	f.safeDrop()
  	f.torrentDropFunc()
@@ -689,7 +707,7 @@
  func (f *Fetcher) safeDrop() {
  	defer func() {
  		// ignore panic
-@@ -162,21 +196,10 @@
+@@ -162,21 +203,10 @@
  	return f.meta
  }
  
@@ -715,18 +733,47 @@
  }
  
  func (f *Fetcher) Progress() fetcher.Progress {
-@@ -469,8 +492,8 @@
- 				}
+@@ -459,24 +489,26 @@
+ 
+ 	// Do not add external tracker to a private torrent.
+ 	if !privateTorrent {
+-		// use map to deduplicate
+-		trackers := make(map[string]bool)
++		// Per-task trackers come first so a torrent's own announce list wins
++		// over the subscription lists, then the configured trackers.
++		groups := make([][]string, 0, 2)
+ 		if req.Extra != nil {
+-			extra := req.Extra.(*bt.ReqExtra)
+-			if len(extra.Trackers) > 0 {
+-				for _, tracker := range extra.Trackers {
+-					trackers[tracker] = true
+-				}
++			if extra, ok := req.Extra.(*bt.ReqExtra); ok {
++				groups = append(groups, extra.Trackers)
  			}
  		}
 -		if len(f.config.Trackers) > 0 {
 -			for _, tracker := range f.config.Trackers {
-+		if effective := f.config.effectiveTrackers(); len(effective) > 0 {
-+			for _, tracker := range effective {
- 				trackers[tracker] = true
- 			}
+-				trackers[tracker] = true
+-			}
++		groups = append(groups, f.config.effectiveTrackers())
++		trackers := uniqueTrackers(groups...)
++		// Each tracker spawns its own announce loop, so an unbounded list (the
++		// merged subscriptions easily reach a couple hundred entries) burns a
++		// whole CPU core on small ARM boards. Discovery comes from DHT and PEX
++		// as well, so a few dozen trackers is plenty.
++		if len(trackers) > maxTrackersPerTorrent {
++			trackers = trackers[:maxTrackersPerTorrent]
  		}
-@@ -581,11 +604,13 @@
+ 		if len(trackers) > 0 {
+-			announceList := make([][]string, 0)
+-			for tracker := range trackers {
++			announceList := make([][]string, 0, len(trackers))
++			for _, tracker := range trackers {
+ 				announceList = append(announceList, []string{tracker})
+ 			}
+ 			f.torrent.AddTrackers(announceList)
+@@ -581,11 +613,13 @@
  
  func (fm *FetcherManager) DefaultConfig() any {
  	return &config{
@@ -958,7 +1005,7 @@
 +}
 --- a/internal/protocol/bt/trackers.go
 +++ b/internal/protocol/bt/trackers.go
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,278 @@
 +package bt
 +
 +import (
@@ -979,6 +1026,13 @@
 +
 +// maxTrackerSubscribeSources bounds how many subscriptions one config may hold.
 +const maxTrackerSubscribeSources = 64
++
++// maxTrackersPerTorrent caps how many trackers are attached to a single
++// torrent. Every tracker runs its own announce loop, and the merged
++// subscription lists reach a couple hundred entries; on a small ARM box that
++// is enough UDP announce traffic to keep a core busy. DHT and PEX find peers
++// just as well, so the first few dozen trackers are plenty.
++const maxTrackersPerTorrent = 48
 +
 +func defaultTrackerSubscribeURLs() []string {
 +	return []string{
@@ -1203,7 +1257,9 @@
 +}
 +
 +// applyTrackers appends newly discovered trackers to every active non-private
-+// torrent. Private torrents never receive external trackers.
++// torrent. Private torrents never receive external trackers. The list is capped
++// like addTorrent does, otherwise a refresh would push the full merged
++// subscription list onto torrents that were created with only a few.
 +func applyTrackers(trackers []string) {
 +	if len(trackers) == 0 {
 +		return
@@ -1212,6 +1268,9 @@
 +	defer lock.Unlock()
 +	if client == nil {
 +		return
++	}
++	if len(trackers) > maxTrackersPerTorrent {
++		trackers = trackers[:maxTrackersPerTorrent]
 +	}
 +	announce := make([][]string, 0, len(trackers))
 +	for _, tracker := range trackers {
@@ -2821,22 +2880,41 @@
  	// handle upload
  	go func() {
  		for _, task := range d.tasks {
-@@ -268,6 +325,14 @@
+@@ -240,7 +297,17 @@
+ 					func() {
+ 						task.statusLock.Lock()
+ 						defer task.statusLock.Unlock()
+-						if task.Status != base.DownloadStatusRunning && !task.Uploading {
++						// Uploading is a fetcher capability flag, not live state,
++						// so a paused BT task still has it set. Skip every state
++						// that is not actively transferring, otherwise a paused
++						// torrent keeps being sampled (and keeps seeding).
++						switch task.Status {
++						case base.DownloadStatusRunning:
++						case base.DownloadStatusDone:
++							if !task.Uploading {
++								return
++							}
++						default:
+ 							return
+ 						}
+ 						// check if task is deleted
+@@ -268,6 +335,14 @@
  						}
  						d.emit(EventKeyProgress, task)
  
-+						// Stats are pulled on the same cadence as speed so
-+						// fetchers stay storage-agnostic. Runtime is refreshed
-+						// in memory every tick, while only a changed durable
-+						// Snapshot reaches bucketTaskStats.
-+						if err := d.captureTaskStats(task, true, false); err != nil {
++						// Stats are sampled on a much slower cadence than the
++						// speed counters: a protocol Stats() call can walk every
++						// peer and rebuild a full piece bitset, which is too
++						// expensive to run on every tick on small ARM boards.
++						if err := d.captureTaskStatsThrottled(task); err != nil {
 +							d.Logger.Warn().Err(err).Msgf("persist task stats failed, task id: %s", task.ID)
 +						}
 +
  						// store fetcher progress when download/upload data changed
  						if !downloadDataChanged && !uploadDataChanged {
  							return
-@@ -343,18 +408,30 @@
+@@ -343,18 +418,30 @@
  	ctl.GetConfig = func(v any) {
  		d.getProtocolConfig(fm.Name(), v)
  	}
@@ -2876,7 +2954,7 @@
  		}
  	}
  	fetcher.Setup(ctl)
-@@ -464,20 +541,71 @@
+@@ -464,20 +551,71 @@
  	return d.doCreate(fetcher, initOpt)
  }
  
@@ -2954,7 +3032,7 @@
  }
  
  func (d *Downloader) Create(rrId string) (taskId string, err error) {
-@@ -495,6 +623,24 @@
+@@ -495,6 +633,24 @@
  	return d.doCreate(fetcher, nil)
  }
  
@@ -2979,7 +3057,7 @@
  // Patch modifies task-specific data based on the protocol.
  // For HTTP protocol, it can modify Request info.
  // For BT protocol, it can modify SelectFiles.
-@@ -681,8 +827,46 @@
+@@ -681,8 +837,46 @@
  		return d.deleteAll(force)
  	}
  
@@ -3026,7 +3104,7 @@
  		return
  	}
  
-@@ -691,6 +875,16 @@
+@@ -691,6 +885,16 @@
  	for _, task := range deleteTasks {
  		deleteIds = append(deleteIds, task.ID)
  		deleteTasksPtr = append(deleteTasksPtr, task)
@@ -3043,7 +3121,7 @@
  	}
  	func() {
  		d.lock.Lock()
-@@ -719,12 +913,14 @@
+@@ -719,12 +923,14 @@
  		}
  	}
  
@@ -3058,7 +3136,7 @@
  	func() {
  		d.lock.Lock()
  		defer d.lock.Unlock()
-@@ -734,6 +930,9 @@
+@@ -734,6 +940,9 @@
  		}
  		d.tasks = make([]*Task, 0)
  		d.waitTasks = make([]*Task, 0)
@@ -3068,7 +3146,7 @@
  	}()
  
  	for _, task := range deleteTasksTemp {
-@@ -741,6 +940,7 @@
+@@ -741,6 +950,7 @@
  			return
  		}
  	}
@@ -3076,7 +3154,7 @@
  	return
  }
  
-@@ -749,7 +949,15 @@
+@@ -749,7 +959,15 @@
  	if task == nil {
  		return sr, ErrTaskNotFound
  	}
@@ -3092,7 +3170,7 @@
  		err = func() error {
  			task.statusLock.Lock()
  			defer task.statusLock.Unlock()
-@@ -760,7 +968,10 @@
+@@ -760,7 +978,10 @@
  			return
  		}
  	}
@@ -3104,7 +3182,7 @@
  	return
  }
  
-@@ -772,6 +983,9 @@
+@@ -772,6 +993,9 @@
  		if err := d.storage.Delete(bucketSave, task.ID); err != nil {
  			return err
  		}
@@ -3114,7 +3192,7 @@
  
  		if task.fetcher != nil {
  			if err := task.fetcher.Close(); err != nil {
-@@ -950,10 +1164,105 @@
+@@ -950,10 +1174,105 @@
  }
  
  func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
@@ -3220,7 +3298,7 @@
  func (d *Downloader) getProtocolConfig(name string, v any) bool {
  	cfg, err := d.GetConfig()
  	if err != nil {
-@@ -1025,6 +1334,11 @@
+@@ -1025,6 +1344,11 @@
  	task.Progress.Downloaded = totalSize
  	task.updateStatus(base.DownloadStatusDone)
  	d.storage.Put(bucketTask, task.ID, task.clone())
@@ -3232,7 +3310,7 @@
  	d.emit(EventKeyDone, task)
  	d.emit(EventKeyFinally, task, err)
  	d.notifyRunning()
-@@ -1082,6 +1396,14 @@
+@@ -1082,6 +1406,14 @@
  			autoExtractEnabled = cfg.Archive.AutoExtract
  		}
  
@@ -3247,7 +3325,7 @@
  		// Auto-extract archive files using the extraction queue
  		// This ensures only one extraction runs at a time to prevent resource exhaustion
  		if autoExtractEnabled && isArchiveFile(downloadFilePath) {
-@@ -1090,6 +1412,103 @@
+@@ -1090,6 +1422,103 @@
  	}
  }
  
@@ -3351,7 +3429,7 @@
  func (d *Downloader) doOnError(task *Task, err error) {
  	d.Logger.Warn().Err(err).Msgf("task download failed, task id: %s", task.ID)
  	task.updateStatus(base.DownloadStatusError)
-@@ -1197,6 +1616,13 @@
+@@ -1197,6 +1626,13 @@
  	// Replace placeholders in download path (e.g., %year%, %month%, %day%, %date%)
  	opts.Path = util.ReplacePathPlaceholders(opts.Path)
  
@@ -3365,7 +3443,31 @@
  	// if enable white download directory, check if the download directory is in the white list
  	if len(d.cfg.WhiteDownloadDirs) > 0 {
  		inWhiteList := false
-@@ -1551,7 +1977,8 @@
+@@ -1233,6 +1669,11 @@
+ 			d.Logger.Error().Stack().Err(err).Msgf("restore fetcher failed, task id: %s", task.ID)
+ 			return
+ 		}
++		// Pausing clears Uploading (a paused BT task no longer seeds), so
++		// re-derive it from the fetcher capability when the task starts again.
++		if task.fetcher != nil {
++			_, task.Uploading = task.fetcher.(fetcher.Uploader)
++		}
+ 		needCreate = !task.IsCreated
+ 		task.updateStatus(base.DownloadStatusRunning)
+ 
+@@ -1334,6 +1775,11 @@
+ 				return err
+ 			}
+ 		}
++		// Pause stops seeding as well (the BT fetcher disallows data upload), so
++		// clear the flag. Otherwise the panel keeps showing an upload rate and
++		// the speed loop keeps sampling a task that is not transferring.
++		task.Uploading = false
++		task.Progress.UploadSpeed = 0
+ 		if task.fetcherManager != nil && task.fetcher != nil {
+ 			if err := d.saveTask(task); err != nil {
+ 				return err
+@@ -1551,7 +1997,8 @@
  	d.storage.Put(bucketTask, task.ID, task.clone())
  
  	// Extract the archive
@@ -3375,7 +3477,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1573,7 +2000,8 @@
+@@ -1573,7 +2020,8 @@
  	d.Logger.Info().Msgf("starting multi-part archive extraction, first part: %s, task id: %s", firstPartPath, task.ID)
  
  	// Extract the multi-part archive
@@ -3385,7 +3487,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1706,6 +2134,9 @@
+@@ -1706,6 +2154,9 @@
  	return files
  }
  
@@ -3395,7 +3497,7 @@
  // handleExtractionResult handles the result of an extraction operation
  func (d *Downloader) handleExtractionResult(task *Task, extractErr error, archiveFiles []string, deleteAfterExtract bool) {
  	if extractErr != nil {
-@@ -1720,16 +2151,23 @@
+@@ -1720,16 +2171,23 @@
  		d.emit(EventKeyProgress, task)
  		d.storage.Put(bucketTask, task.ID, task.clone())
  
@@ -3427,7 +3529,7 @@
  		}
  	}
  }
-@@ -1768,6 +2206,7 @@
+@@ -1768,6 +2226,7 @@
  
  	task.statusLock = &sync.Mutex{}
  	task.lock = &sync.Mutex{}
@@ -4008,7 +4110,7 @@
  
  	fetcherManager fetcher.FetcherManager
  	fetcher        fetcher.Fetcher
-@@ -38,6 +84,13 @@
+@@ -38,6 +84,17 @@
  	lock           *sync.Mutex
  	speedArr       []int64
  	uploadSpeedArr []int64
@@ -4019,10 +4121,14 @@
 +	statsLock     *sync.Mutex
 +	statsLoaded   bool
 +	statsSnapshot []byte
++	// statsSampledAt throttles the expensive protocol Stats() call. BT builds a
++	// full piece bitset and walks every peer per call, which is far too costly
++	// at the speed-sampling cadence on a small ARM box.
++	statsSampledAt time.Time
  }
  
  func NewTask() *Task {
-@@ -98,6 +151,10 @@
+@@ -98,6 +155,10 @@
  func (t *Task) updateStatus(status base.Status) {
  	t.UpdatedAt = time.Now()
  	t.Status = status
@@ -4033,7 +4139,7 @@
  }
  
  func (t *Task) clone() *Task {
-@@ -167,7 +224,6 @@
+@@ -167,7 +228,6 @@
  		cfg.FetchManagers = []fetcher.FetcherManager{
  			new(http.FetcherManager),
  			new(bt.FetcherManager),
@@ -4848,12 +4954,13 @@
 +}
 --- a/pkg/download/task_stats.go
 +++ b/pkg/download/task_stats.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,117 @@
 +package download
 +
 +import (
 +	"bytes"
 +	"encoding/json"
++	"time"
 +
 +	"github.com/GopeedLab/gopeed/internal/fetcher"
 +)
@@ -4864,17 +4971,39 @@
 +	Snapshot json.RawMessage `json:"snapshot"`
 +}
 +
++// statsSampleInterval throttles the background statistics sampling. Building a
++// BT piece bitset and walking every connected peer costs milliseconds on a small
++// ARM board, so doing it on every speed tick (350ms) is what pins a core with a
++// handful of torrents. The speed counters still update every tick; only the
++// protocol statistics are sampled on this slower cadence.
++const statsSampleInterval = 5 * time.Second
++
 +// captureTaskStats samples the fetcher statistics. With live set, runtime data
 +// is also refreshed; without it only the persisted snapshot is touched. force
 +// writes to storage even when the snapshot did not change.
 +func (d *Downloader) captureTaskStats(task *Task, live, force bool) error {
++	return d.captureTaskStatsSince(task, live, force, 0)
++}
++
++// captureTaskStatsThrottled is the background variant: it skips the sample when
++// the previous one is younger than statsSampleInterval, and reuses the cached
++// values in that case.
++func (d *Downloader) captureTaskStatsThrottled(task *Task) error {
++	return d.captureTaskStatsSince(task, true, false, statsSampleInterval)
++}
++
++func (d *Downloader) captureTaskStatsSince(task *Task, live, force bool, minInterval time.Duration) error {
 +	if task == nil || task.fetcher == nil || task.statsLock == nil {
++		return nil
++	}
++	if minInterval > 0 && !task.statsSampledAt.IsZero() && time.Since(task.statsSampledAt) < minInterval {
 +		return nil
 +	}
 +	stats := task.fetcher.Stats()
 +	if stats == nil {
 +		return nil
 +	}
++	task.statsSampledAt = time.Now()
 +	if !live {
 +		stats = &fetcher.Stats{Snapshot: stats.Snapshot}
 +	}

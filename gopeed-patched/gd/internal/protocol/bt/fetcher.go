@@ -136,11 +136,18 @@ func (f *Fetcher) Start() (err error) {
 		}
 	}
 	f.torrent.AllowDataDownload()
+	// Resume must undo the upload restriction Pause() applies, otherwise a
+	// paused-then-resumed torrent never serves data again until a restart.
+	f.torrent.AllowDataUpload()
 	return
 }
 
 func (f *Fetcher) Pause() (err error) {
 	f.torrent.DisallowDataDownload()
+	// Without this the torrent keeps seeding after the user pauses it: the task
+	// shows "pause" in the UI while uploads keep flowing, and the downloader
+	// keeps sampling stats for it (Uploading stays true), which pins a core.
+	f.torrent.DisallowDataUpload()
 	return
 }
 
@@ -482,24 +489,26 @@ func (f *Fetcher) addTorrent(req *base.Request, fromUpload bool) (err error) {
 
 	// Do not add external tracker to a private torrent.
 	if !privateTorrent {
-		// use map to deduplicate
-		trackers := make(map[string]bool)
+		// Per-task trackers come first so a torrent's own announce list wins
+		// over the subscription lists, then the configured trackers.
+		groups := make([][]string, 0, 2)
 		if req.Extra != nil {
-			extra := req.Extra.(*bt.ReqExtra)
-			if len(extra.Trackers) > 0 {
-				for _, tracker := range extra.Trackers {
-					trackers[tracker] = true
-				}
+			if extra, ok := req.Extra.(*bt.ReqExtra); ok {
+				groups = append(groups, extra.Trackers)
 			}
 		}
-		if effective := f.config.effectiveTrackers(); len(effective) > 0 {
-			for _, tracker := range effective {
-				trackers[tracker] = true
-			}
+		groups = append(groups, f.config.effectiveTrackers())
+		trackers := uniqueTrackers(groups...)
+		// Each tracker spawns its own announce loop, so an unbounded list (the
+		// merged subscriptions easily reach a couple hundred entries) burns a
+		// whole CPU core on small ARM boards. Discovery comes from DHT and PEX
+		// as well, so a few dozen trackers is plenty.
+		if len(trackers) > maxTrackersPerTorrent {
+			trackers = trackers[:maxTrackersPerTorrent]
 		}
 		if len(trackers) > 0 {
-			announceList := make([][]string, 0)
-			for tracker := range trackers {
+			announceList := make([][]string, 0, len(trackers))
+			for _, tracker := range trackers {
 				announceList = append(announceList, []string{tracker})
 			}
 			f.torrent.AddTrackers(announceList)

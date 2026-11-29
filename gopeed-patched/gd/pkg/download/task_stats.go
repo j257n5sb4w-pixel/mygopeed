@@ -3,6 +3,7 @@ package download
 import (
 	"bytes"
 	"encoding/json"
+	"time"
 
 	"github.com/GopeedLab/gopeed/internal/fetcher"
 )
@@ -13,17 +14,39 @@ type storedTaskStats struct {
 	Snapshot json.RawMessage `json:"snapshot"`
 }
 
+// statsSampleInterval throttles the background statistics sampling. Building a
+// BT piece bitset and walking every connected peer costs milliseconds on a small
+// ARM board, so doing it on every speed tick (350ms) is what pins a core with a
+// handful of torrents. The speed counters still update every tick; only the
+// protocol statistics are sampled on this slower cadence.
+const statsSampleInterval = 5 * time.Second
+
 // captureTaskStats samples the fetcher statistics. With live set, runtime data
 // is also refreshed; without it only the persisted snapshot is touched. force
 // writes to storage even when the snapshot did not change.
 func (d *Downloader) captureTaskStats(task *Task, live, force bool) error {
+	return d.captureTaskStatsSince(task, live, force, 0)
+}
+
+// captureTaskStatsThrottled is the background variant: it skips the sample when
+// the previous one is younger than statsSampleInterval, and reuses the cached
+// values in that case.
+func (d *Downloader) captureTaskStatsThrottled(task *Task) error {
+	return d.captureTaskStatsSince(task, true, false, statsSampleInterval)
+}
+
+func (d *Downloader) captureTaskStatsSince(task *Task, live, force bool, minInterval time.Duration) error {
 	if task == nil || task.fetcher == nil || task.statsLock == nil {
+		return nil
+	}
+	if minInterval > 0 && !task.statsSampledAt.IsZero() && time.Since(task.statsSampledAt) < minInterval {
 		return nil
 	}
 	stats := task.fetcher.Stats()
 	if stats == nil {
 		return nil
 	}
+	task.statsSampledAt = time.Now()
 	if !live {
 		stats = &fetcher.Stats{Snapshot: stats.Snapshot}
 	}

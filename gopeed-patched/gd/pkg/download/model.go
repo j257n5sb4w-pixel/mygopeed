@@ -91,6 +91,10 @@ type Task struct {
 	statsLock     *sync.Mutex
 	statsLoaded   bool
 	statsSnapshot []byte
+	// statsSampledAt throttles the expensive protocol Stats() call. BT builds a
+	// full piece bitset and walks every peer per call, which is far too costly
+	// at the speed-sampling cadence on a small ARM box.
+	statsSampledAt time.Time
 }
 
 func NewTask() *Task {
