@@ -17,7 +17,7 @@
 | **代理只管 HTTP**（2026-11-14） | `pkg/base/model.go`、`pkg/download/downloader.go` | `proxy.mode` = `off`/`all`/`partial` + `proxy.keywords[]`；只有 http 协议拿到代理函数，BT 永远直连；partial 模式按请求 URL 子串匹配，命中才走代理 |
 | **移除 ed2k 协议**（2026-11-14） | 删除 `internal/protocol/ed2k/`、`pkg/protocol/ed2k/`；`pkg/download/model.go`、`go.mod` | ed2k 全链路删掉（FetcherManager 只留 http/bt、goed2k 依赖移除），`ed2k://` 链接统一报 `unsupported protocol` |
 
-完整 diff 一次打全：**`local-patches.patch`**（共 **43 个文件**：**22 个新增、17 个改动、4 个删除**（ed2k 两个目录）；5452 行；`patch -p1 --remove-empty-files` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
+完整 diff 一次打全：**`local-patches.patch`**（共 **43 个文件**：**22 个新增、17 个改动、4 个删除**（ed2k 两个目录）；5486 行；`patch -p1 --remove-empty-files` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
 
 > **2026-11-14 合并说明**：另一个 agent 曾用「官方 1.9.3 + 做种清理」重编了一版覆盖线上，把这里的改名 / 路径映射 / 密码表 / 延迟删包全丢了。现在两边已经合并回一份源码树（就是本目录 `gd/`），线上二进制 `1.9.3-local` 同时带全部七类改动，编译命令见下。
 
@@ -369,6 +369,10 @@ POST /api/v1/tasks/batch
 
 - **`trackers` 字段没了**，拆成 `trackerSubscribeUrls`（后端定时拉）+ `customTrackers`（手填）。
   1.x 的老配置在 `NormalizeConfig` 里自动迁移：读到 `trackers` 且 `customTrackers` 为空就搬过去，**不丢用户配置**。
+- 光有 `NormalizeConfig` 不够：`PUT /config` 才走它，而 db 里存的还是老结构，`GetConfig` 直接读出来就是 argv。
+  所以 `Setup()` 里补了 `normalizeStoredProtocolConfigs()`，启动时把已存的 protocolConfig 重跑一遍归一化，
+  有变化才写回并打一行 `protocol config migrated to the current layout`。**升级二进制后第一次启动就完成迁移**，
+  不需要手工改 db 或重新保存设置。
 - 默认 11 个订阅源（ngosang 8 个 + XIU2 3 个），每源上限 2 MiB、最多 64 个源、单个列表最多 2 万条 tracker。
 - 后台 job `bt/update-trackers`，`Every: 24h`、`Timeout: 90s`，并发度 4。**只有 `autoUpdateTrackers: true` 时定时任务才跑**，
   手动 `POST /api/v1/protocols/bt/jobs/update-trackers/trigger` 无视这个开关（`source=manual`）。

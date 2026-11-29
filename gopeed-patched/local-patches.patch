@@ -2748,7 +2748,18 @@
  		return err
  	}
  	// load config from storage
-@@ -183,6 +201,9 @@
+@@ -174,6 +192,10 @@
+ 			})
+ 		}
+ 	}
++	// Upgrade a config that was written by an older build: the shape of some
++	// protocol configs changed (bt.trackers became customTrackers +
++	// trackerSubscribeUrls), so re-run every normalizer once and persist.
++	d.normalizeStoredProtocolConfigs()
+ 
+ 	// load tasks from storage
+ 	var tasks []*Task
+@@ -183,6 +205,9 @@
  	if tasks == nil {
  		tasks = make([]*Task, 0)
  	} else {
@@ -2758,7 +2769,7 @@
  		for i := len(tasks) - 1; i >= 0; i-- {
  			task := tasks[i]
  			// Remove broken tasks
-@@ -193,9 +214,13 @@
+@@ -193,9 +218,13 @@
  			d.assignFetcherManager(task)
  			initTask(task)
  			if task.Status != base.DownloadStatusDone && task.Status != base.DownloadStatusError {
@@ -2772,7 +2783,7 @@
  	}
  	d.tasks = tasks
  	// sort by create time
-@@ -213,9 +238,37 @@
+@@ -213,9 +242,37 @@
  	}
  	d.extensions = extensions
  
@@ -2810,7 +2821,7 @@
  	// handle upload
  	go func() {
  		for _, task := range d.tasks {
-@@ -268,6 +321,14 @@
+@@ -268,6 +325,14 @@
  						}
  						d.emit(EventKeyProgress, task)
  
@@ -2825,7 +2836,7 @@
  						// store fetcher progress when download/upload data changed
  						if !downloadDataChanged && !uploadDataChanged {
  							return
-@@ -343,18 +404,30 @@
+@@ -343,18 +408,30 @@
  	ctl.GetConfig = func(v any) {
  		d.getProtocolConfig(fm.Name(), v)
  	}
@@ -2865,7 +2876,7 @@
  		}
  	}
  	fetcher.Setup(ctl)
-@@ -464,20 +537,71 @@
+@@ -464,20 +541,71 @@
  	return d.doCreate(fetcher, initOpt)
  }
  
@@ -2943,7 +2954,7 @@
  }
  
  func (d *Downloader) Create(rrId string) (taskId string, err error) {
-@@ -495,6 +619,24 @@
+@@ -495,6 +623,24 @@
  	return d.doCreate(fetcher, nil)
  }
  
@@ -2968,7 +2979,7 @@
  // Patch modifies task-specific data based on the protocol.
  // For HTTP protocol, it can modify Request info.
  // For BT protocol, it can modify SelectFiles.
-@@ -681,8 +823,46 @@
+@@ -681,8 +827,46 @@
  		return d.deleteAll(force)
  	}
  
@@ -3015,7 +3026,7 @@
  		return
  	}
  
-@@ -691,6 +871,16 @@
+@@ -691,6 +875,16 @@
  	for _, task := range deleteTasks {
  		deleteIds = append(deleteIds, task.ID)
  		deleteTasksPtr = append(deleteTasksPtr, task)
@@ -3032,7 +3043,7 @@
  	}
  	func() {
  		d.lock.Lock()
-@@ -719,12 +909,14 @@
+@@ -719,12 +913,14 @@
  		}
  	}
  
@@ -3047,7 +3058,7 @@
  	func() {
  		d.lock.Lock()
  		defer d.lock.Unlock()
-@@ -734,6 +926,9 @@
+@@ -734,6 +930,9 @@
  		}
  		d.tasks = make([]*Task, 0)
  		d.waitTasks = make([]*Task, 0)
@@ -3057,7 +3068,7 @@
  	}()
  
  	for _, task := range deleteTasksTemp {
-@@ -741,6 +936,7 @@
+@@ -741,6 +940,7 @@
  			return
  		}
  	}
@@ -3065,7 +3076,7 @@
  	return
  }
  
-@@ -749,7 +945,15 @@
+@@ -749,7 +949,15 @@
  	if task == nil {
  		return sr, ErrTaskNotFound
  	}
@@ -3081,7 +3092,7 @@
  		err = func() error {
  			task.statusLock.Lock()
  			defer task.statusLock.Unlock()
-@@ -760,7 +964,10 @@
+@@ -760,7 +968,10 @@
  			return
  		}
  	}
@@ -3093,7 +3104,7 @@
  	return
  }
  
-@@ -772,6 +979,9 @@
+@@ -772,6 +983,9 @@
  		if err := d.storage.Delete(bucketSave, task.ID); err != nil {
  			return err
  		}
@@ -3103,7 +3114,7 @@
  
  		if task.fetcher != nil {
  			if err := task.fetcher.Close(); err != nil {
-@@ -950,10 +1160,82 @@
+@@ -950,10 +1164,105 @@
  }
  
  func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
@@ -3150,6 +3161,29 @@
 +
 +// mergeProtocolState copies the previously stored state section into raw when
 +// the incoming payload has none.
++// normalizeStoredProtocolConfigs re-normalizes the config loaded from storage
++// so that an upgrade does not silently drop fields whose layout changed.
++func (d *Downloader) normalizeStoredProtocolConfigs() {
++	cfg := d.cfg.DownloaderStoreConfig
++	if cfg == nil || len(cfg.ProtocolConfig) == 0 {
++		return
++	}
++	before, err := json.Marshal(cfg.ProtocolConfig)
++	if err != nil {
++		return
++	}
++	d.normalizeProtocolConfigs(cfg)
++	after, err := json.Marshal(cfg.ProtocolConfig)
++	if err != nil || string(before) == string(after) {
++		return
++	}
++	if err := d.storage.Put(bucketConfig, "config", cfg); err != nil {
++		d.Logger.Warn().Err(err).Msg("persist migrated protocol config failed")
++		return
++	}
++	d.Logger.Info().Msg("protocol config migrated to the current layout")
++}
++
 +func (d *Downloader) mergeProtocolState(name string, raw json.RawMessage) json.RawMessage {
 +	if d.cfg.DownloaderStoreConfig == nil || d.cfg.DownloaderStoreConfig.ProtocolConfig == nil {
 +		return raw
@@ -3186,7 +3220,7 @@
  func (d *Downloader) getProtocolConfig(name string, v any) bool {
  	cfg, err := d.GetConfig()
  	if err != nil {
-@@ -1025,6 +1307,11 @@
+@@ -1025,6 +1334,11 @@
  	task.Progress.Downloaded = totalSize
  	task.updateStatus(base.DownloadStatusDone)
  	d.storage.Put(bucketTask, task.ID, task.clone())
@@ -3198,7 +3232,7 @@
  	d.emit(EventKeyDone, task)
  	d.emit(EventKeyFinally, task, err)
  	d.notifyRunning()
-@@ -1082,6 +1369,14 @@
+@@ -1082,6 +1396,14 @@
  			autoExtractEnabled = cfg.Archive.AutoExtract
  		}
  
@@ -3213,7 +3247,7 @@
  		// Auto-extract archive files using the extraction queue
  		// This ensures only one extraction runs at a time to prevent resource exhaustion
  		if autoExtractEnabled && isArchiveFile(downloadFilePath) {
-@@ -1090,6 +1385,103 @@
+@@ -1090,6 +1412,103 @@
  	}
  }
  
@@ -3317,7 +3351,7 @@
  func (d *Downloader) doOnError(task *Task, err error) {
  	d.Logger.Warn().Err(err).Msgf("task download failed, task id: %s", task.ID)
  	task.updateStatus(base.DownloadStatusError)
-@@ -1197,6 +1589,13 @@
+@@ -1197,6 +1616,13 @@
  	// Replace placeholders in download path (e.g., %year%, %month%, %day%, %date%)
  	opts.Path = util.ReplacePathPlaceholders(opts.Path)
  
@@ -3331,7 +3365,7 @@
  	// if enable white download directory, check if the download directory is in the white list
  	if len(d.cfg.WhiteDownloadDirs) > 0 {
  		inWhiteList := false
-@@ -1551,7 +1950,8 @@
+@@ -1551,7 +1977,8 @@
  	d.storage.Put(bucketTask, task.ID, task.clone())
  
  	// Extract the archive
@@ -3341,7 +3375,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1573,7 +1973,8 @@
+@@ -1573,7 +2000,8 @@
  	d.Logger.Info().Msgf("starting multi-part archive extraction, first part: %s, task id: %s", firstPartPath, task.ID)
  
  	// Extract the multi-part archive
@@ -3351,7 +3385,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1706,6 +2107,9 @@
+@@ -1706,6 +2134,9 @@
  	return files
  }
  
@@ -3361,7 +3395,7 @@
  // handleExtractionResult handles the result of an extraction operation
  func (d *Downloader) handleExtractionResult(task *Task, extractErr error, archiveFiles []string, deleteAfterExtract bool) {
  	if extractErr != nil {
-@@ -1720,16 +2124,23 @@
+@@ -1720,16 +2151,23 @@
  		d.emit(EventKeyProgress, task)
  		d.storage.Put(bucketTask, task.ID, task.clone())
  
@@ -3393,7 +3427,7 @@
  		}
  	}
  }
-@@ -1768,6 +2179,7 @@
+@@ -1768,6 +2206,7 @@
  
  	task.statusLock = &sync.Mutex{}
  	task.lock = &sync.Mutex{}

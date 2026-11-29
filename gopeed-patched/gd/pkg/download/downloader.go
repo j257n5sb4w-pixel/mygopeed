@@ -192,6 +192,10 @@ func (d *Downloader) Setup() error {
 			})
 		}
 	}
+	// Upgrade a config that was written by an older build: the shape of some
+	// protocol configs changed (bt.trackers became customTrackers +
+	// trackerSubscribeUrls), so re-run every normalizer once and persist.
+	d.normalizeStoredProtocolConfigs()
 
 	// load tasks from storage
 	var tasks []*Task
@@ -1203,6 +1207,29 @@ func (d *Downloader) normalizeProtocolConfigs(v *base.DownloaderStoreConfig) {
 
 // mergeProtocolState copies the previously stored state section into raw when
 // the incoming payload has none.
+// normalizeStoredProtocolConfigs re-normalizes the config loaded from storage
+// so that an upgrade does not silently drop fields whose layout changed.
+func (d *Downloader) normalizeStoredProtocolConfigs() {
+	cfg := d.cfg.DownloaderStoreConfig
+	if cfg == nil || len(cfg.ProtocolConfig) == 0 {
+		return
+	}
+	before, err := json.Marshal(cfg.ProtocolConfig)
+	if err != nil {
+		return
+	}
+	d.normalizeProtocolConfigs(cfg)
+	after, err := json.Marshal(cfg.ProtocolConfig)
+	if err != nil || string(before) == string(after) {
+		return
+	}
+	if err := d.storage.Put(bucketConfig, "config", cfg); err != nil {
+		d.Logger.Warn().Err(err).Msg("persist migrated protocol config failed")
+		return
+	}
+	d.Logger.Info().Msg("protocol config migrated to the current layout")
+}
+
 func (d *Downloader) mergeProtocolState(name string, raw json.RawMessage) json.RawMessage {
 	if d.cfg.DownloaderStoreConfig == nil || d.cfg.DownloaderStoreConfig.ProtocolConfig == nil {
 		return raw
