@@ -17,6 +17,48 @@ import (
 type ResolveResult struct {
 	ID  string         `json:"id"`
 	Res *base.Resource `json:"res"`
+	// SuggestedDownloadDir is a hint for clients that let the backend decide
+	// where a resource belongs (for example a category directory).
+	SuggestedDownloadDir string `json:"suggestedDownloadDir,omitempty"`
+}
+
+// TaskGroup is a logical bundle of tasks created by one batch request. Tasks
+// carry the group id in Task.ParentID.
+type TaskGroup struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Path      string    `json:"path"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// CreateTaskBatchResult is the batch creation response. ParentID is set when
+// the request asked for a task group.
+type CreateTaskBatchResult struct {
+	TaskIDs  []string `json:"taskIds"`
+	ParentID string   `json:"parentId,omitempty"`
+}
+
+// TaskRuntimeStatus is the small, high-frequency polling payload of one task.
+// It deliberately leaves out the full task meta so a panel can refresh every
+// second without re-reading the whole task list.
+type TaskRuntimeStatus struct {
+	Status          base.Status         `json:"status"`
+	Used            int64               `json:"used"`
+	Speed           int64               `json:"speed"`
+	Downloaded      int64               `json:"downloaded"`
+	Total           int64               `json:"total"`
+	UploadSpeed     int64               `json:"uploadSpeed"`
+	Uploaded        int64               `json:"uploaded"`
+	ExtractStatus   ExtractStatus       `json:"extractStatus,omitempty"`
+	ExtractProgress int                 `json:"extractProgress,omitempty"`
+	Files           []FileRuntimeStatus `json:"files"`
+}
+
+// FileRuntimeStatus is the per-file progress row of TaskRuntimeStatus.
+type FileRuntimeStatus struct {
+	Index      int   `json:"index"`
+	Size       int64 `json:"size"`
+	Downloaded int64 `json:"downloaded"`
 }
 
 type Task struct {
@@ -29,6 +71,11 @@ type Task struct {
 	IsCreated bool                 `json:"isCreated"`
 	CreatedAt time.Time            `json:"createdAt"`
 	UpdatedAt time.Time            `json:"updatedAt"`
+	// DoneAt keeps the moment the task reached the done state so clients can
+	// show how long ago a download finished.
+	DoneAt *time.Time `json:"doneAt,omitempty"`
+	// ParentID links the task to its TaskGroup, empty for standalone tasks.
+	ParentID string `json:"parentId,omitempty"`
 
 	fetcherManager fetcher.FetcherManager
 	fetcher        fetcher.Fetcher
@@ -37,6 +84,13 @@ type Task struct {
 	lock           *sync.Mutex
 	speedArr       []int64
 	uploadSpeedArr []int64
+
+	// stats caches the last fetched protocol statistics. Runtime telemetry is
+	// dropped as soon as the task stops; Snapshot is kept and persisted.
+	stats         *fetcher.Stats
+	statsLock     *sync.Mutex
+	statsLoaded   bool
+	statsSnapshot []byte
 }
 
 func NewTask() *Task {
@@ -97,6 +151,10 @@ func (t *Task) MarshalJSON() ([]byte, error) {
 func (t *Task) updateStatus(status base.Status) {
 	t.UpdatedAt = time.Now()
 	t.Status = status
+	if status == base.DownloadStatusDone {
+		doneAt := time.Now()
+		t.DoneAt = &doneAt
+	}
 }
 
 func (t *Task) clone() *Task {

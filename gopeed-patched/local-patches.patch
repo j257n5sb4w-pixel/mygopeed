@@ -1,13 +1,186 @@
+--- a/cmd/gopeed-headless/main.go
++++ b/cmd/gopeed-headless/main.go
+@@ -0,0 +1,105 @@
++package main
++
++import (
++	"encoding/json"
++	"flag"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/GopeedLab/gopeed/cmd"
++	"github.com/GopeedLab/gopeed/pkg/base"
++	"github.com/GopeedLab/gopeed/pkg/rest/model"
++)
++
++func main() {
++	var (
++		network  = flag.String("network", "tcp", "listen network: tcp | unix")
++		address  = flag.String("A", "0.0.0.0", "bind address")
++		port     = flag.Int("P", 9999, "bind port (tcp only)")
++		apiToken = flag.String("T", "", "API token; empty disables auth")
++		storage  = flag.String("d", "", "storage dir (default: <exe dir>/storage)")
++		white    = flag.String("white-download-dirs", "", "comma separated download dir allowlist")
++		dlDir    = flag.String("download-dir", "", "default download dir")
++		maxRun   = flag.Int("max-running", 0, "max concurrent running tasks (0 keeps stored value)")
++		confFile = flag.String("c", "", "JSON file with a base.DownloaderStoreConfig used as the initial config")
++		showVer  = flag.Bool("v", false, "print version and exit")
++	)
++	flag.Parse()
++
++	if *showVer {
++		fmt.Printf("gopeed %s (headless)\n", base.Version)
++		return
++	}
++
++	var storageDir string
++	if *storage != "" {
++		storageDir = *storage
++	} else {
++		exe, err := os.Executable()
++		if err != nil {
++			fatal(err)
++		}
++		storageDir = filepath.Join(filepath.Dir(exe), "storage")
++	}
++	if err := os.MkdirAll(storageDir, 0o755); err != nil {
++		fatal(err)
++	}
++
++	var whiteDirs []string
++	if *white != "" {
++		for _, d := range strings.Split(*white, ",") {
++			if d = strings.TrimSpace(d); d != "" {
++				whiteDirs = append(whiteDirs, d)
++			}
++		}
++	}
++
++	var dlCfg *base.DownloaderStoreConfig
++	if *confFile != "" {
++		raw, err := os.ReadFile(*confFile)
++		if err != nil {
++			fatal(err)
++		}
++		dlCfg = &base.DownloaderStoreConfig{}
++		if err := json.Unmarshal(raw, dlCfg); err != nil {
++			fatal(fmt.Errorf("parse %s: %w", *confFile, err))
++		}
++	}
++	if dlCfg == nil {
++		dlCfg = &base.DownloaderStoreConfig{}
++	}
++	if *dlDir != "" {
++		dlCfg.DownloadDir = *dlDir
++	}
++	if *maxRun > 0 {
++		dlCfg.MaxRunning = *maxRun
++	}
++
++	bind := *address
++	if *network == "tcp" {
++		bind = fmt.Sprintf("%s:%d", *address, *port)
++	}
++
++	cfg := &model.StartConfig{
++		Network:           *network,
++		Address:           bind,
++		Storage:           model.StorageBolt,
++		StorageDir:        storageDir,
++		WhiteDownloadDirs: whiteDirs,
++		ApiToken:          *apiToken,
++		DownloadConfig:    dlCfg,
++		ProductionMode:    true,
++		// WebEnable stays false: this build embeds no web UI and serves the
++		// REST API only. That keeps cmd/web's //go:embed dist/* requirement
++		// out of the picture, so no Flutter artifacts are needed to build.
++		WebEnable: false,
++	}
++	cmd.Start(cfg)
++}
++
++func fatal(err error) {
++	fmt.Fprintln(os.Stderr, "gopeed:", err)
++	os.Exit(1)
++}
+--- a/cmd/web/main.go
++++ b/cmd/web/main.go
+@@ -9,12 +9,13 @@
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	"github.com/GopeedLab/gopeed/cmd"
+ 	"github.com/GopeedLab/gopeed/pkg/rest/model"
+ )
+ 
+-//go:embed dist/*
++//go:embed all:dist
+ var dist embed.FS
+ 
+ func main() {
+@@ -43,9 +44,11 @@
+ 		storageDir = filepath.Join(filepath.Dir(exe), "storage")
+ 	}
+ 
++	address := fmt.Sprintf("%s:%d", *args.Address, *args.Port)
++
+ 	cfg := &model.StartConfig{
+ 		Network:           "tcp",
+-		Address:           fmt.Sprintf("%s:%d", *args.Address, *args.Port),
++		Address:           address,
+ 		Storage:           model.StorageBolt,
+ 		StorageDir:        storageDir,
+ 		WhiteDownloadDirs: args.WhiteDownloadDirs,
+@@ -56,6 +59,17 @@
+ 		WebFS:             sub,
+ 		WebAuth:           webAuth,
+ 	}
++
++	// 面板与 REST API 共用同一个端口，所以这里把访问入口打出来，方便直接点开。
++	fmt.Printf("%s\n", strings.Repeat("=", 60))
++	if webAuth == nil {
++		fmt.Println("  [!] 未设置 web 密码，面板与 API 均无鉴权，请勿直接暴露到公网")
++	} else {
++		fmt.Printf("  面板与 API 共用端口 : http://%s\n", address)
++		fmt.Printf("  面板登录用户名      : %s\n", webAuth.Username)
++	}
++	fmt.Printf("%s\n", strings.Repeat("=", 60))
++
+ 	cmd.Start(cfg)
+ }
+ 
 --- a/go.mod
 +++ b/go.mod
-@@ -17,7 +17,6 @@
- 	github.com/matoous/go-nanoid/v2 v2.0.0
- 	github.com/mattn/go-ieproxy v0.0.12
- 	github.com/mholt/archives v0.1.5
--	github.com/monkeyWie/goed2k v0.0.0-20260317100435-7a7575cf2447
- 	github.com/pkg/errors v0.9.1
+@@ -21,6 +21,7 @@
  	github.com/rs/dnscache v0.0.0-20230804202142-fc85eb664529
  	github.com/rs/zerolog v1.31.0
+ 	github.com/xiaoqidun/setft v0.0.0-20220310121541-be86327699ad
++	github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9
+ 	go.etcd.io/bbolt v1.4.3
+ 	golang.org/x/exp v0.0.0-20251219203646-944ab1f22d93
+ )
+@@ -45,7 +46,6 @@
+ 	github.com/klauspost/pgzip v1.2.6 // indirect
+ 	github.com/mikelolasagasti/xz v1.0.1 // indirect
+ 	github.com/minio/minlz v1.0.1 // indirect
+-	github.com/monkeyWie/goed2k v0.0.0-20260317100435-7a7575cf2447 // indirect
+ 	github.com/nwaples/rardecode/v2 v2.2.0 // indirect
+ 	github.com/onsi/ginkgo/v2 v2.23.4 // indirect
+ 	github.com/pierrec/lz4/v4 v4.1.22 // indirect
+@@ -67,7 +67,7 @@
+ 	dario.cat/mergo v1.0.0 // indirect
+ 	github.com/Microsoft/go-winio v0.6.1
+ 	github.com/ProtonMail/go-crypto v0.0.0-20230717121422-5aa5874ade95 // indirect
+-	github.com/RoaringBitmap/roaring v1.9.4 // indirect
++	github.com/RoaringBitmap/roaring v1.9.4
+ 	github.com/acomagu/bufpipe v1.0.4 // indirect
+ 	github.com/alecthomas/atomic v0.1.0-alpha2 // indirect
+ 	github.com/anacrolix/chansync v0.7.0 // indirect
 --- a/go.sum
 +++ b/go.sum
 @@ -386,10 +386,6 @@
@@ -21,9 +194,457 @@
  github.com/mr-tron/base58 v1.2.0 h1:T/HDJBh4ZCPbU39/+c3rRvE0uKBQlU27+QI8LJ4t64o=
  github.com/mr-tron/base58 v1.2.0/go.mod h1:BinMc/sQntlIE1frQmRFPUoPA1Zkr8VRgBdjWI2mNwc=
  github.com/mschoch/smat v0.0.0-20160514031455-90eadee771ae/go.mod h1:qAyveg+e4CE+eKJXWVjKXM4ck2QobLqTDytGJbLLhJg=
+@@ -560,6 +556,8 @@
+ github.com/xiaoqidun/setft v0.0.0-20220310121541-be86327699ad/go.mod h1:Jj8p9bgKGTPQ+M8CdUMS9p7Mmdoxa3OAcAjJQBu0CcI=
+ github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
+ github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
++github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9 h1:K8gF0eekWPEX+57l30ixxzGhHH/qscI3JCnuhbN6V4M=
++github.com/yeka/zip v0.0.0-20231116150916-03d6312748a9/go.mod h1:9BnoKCcgJ/+SLhfAXj15352hTOuVmG5Gzo8xNRINfqI=
+ github.com/yuin/goldmark v1.4.1/go.mod h1:mwnBkeHKe2W/ZEtQ+71ViKU8L12m81fl3OWwC1Zlc8k=
+ github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
+ go.etcd.io/bbolt v1.4.3 h1:dEadXpI6G79deX5prL3QRNP6JB8UxVkqo4UPnHaNXJo=
+--- a/internal/fetcher/fetcher.go
++++ b/internal/fetcher/fetcher.go
+@@ -21,8 +21,9 @@
+ 	Pause() error
+ 	Close() error
+ 
+-	// Stats refreshes health statistics and returns the latest information
+-	Stats() any
++	// Stats returns both the durable protocol snapshot and transient runtime
++	// telemetry. Downloader persists Snapshot and keeps Runtime in memory only.
++	Stats() *Stats
+ 	// Meta returns the meta information of the download.
+ 	Meta() *FetcherMeta
+ 	// Progress returns the progress of the download.
+--- a/internal/fetcher/jobs.go
++++ b/internal/fetcher/jobs.go
+@@ -0,0 +1,78 @@
++package fetcher
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"time"
++)
++
++// TriggerSource tells a cron job whether it was started by the scheduler or by
++// an explicit API call. Protocols usually skip scheduled work only.
++type TriggerSource string
++
++const (
++	TriggerScheduled TriggerSource = "scheduled"
++	TriggerManual    TriggerSource = "manual"
++)
++
++var ErrJobSkipped = errors.New("protocol job skipped")
++var ErrConfigChanged = errors.New("protocol configuration changed during execution")
++
++// ConfigState embeds the common backend-owned state section in a protocol config.
++// Public config PUTs always retain this section from the latest stored config.
++type ConfigState[T any] struct {
++	State T `json:"state"`
++}
++
++// ProtocolHost is scoped to one manager. UpdateState runs against the latest
++// config under Downloader's lock; callbacks must not perform network I/O.
++type ProtocolHost struct {
++	Read        func(any) error
++	UpdateState func(func(config, state json.RawMessage) (any, error)) error
++	Fetch       func(context.Context, string, int64, func([]byte) error) ([]byte, error)
++}
++
++func ReadConfig[T any](host ProtocolHost) (*T, error) {
++	var cfg T
++	if err := host.Read(&cfg); err != nil {
++		return nil, err
++	}
++	return &cfg, nil
++}
++
++// UpdateState gives the callback a detached config snapshot and mutable state.
++// Only the state is committed; edits to the config snapshot are discarded.
++func UpdateState[C, S any](host ProtocolHost, update func(*C, *S) error) error {
++	return host.UpdateState(func(rawConfig, rawState json.RawMessage) (any, error) {
++		var cfg C
++		var state S
++		if err := json.Unmarshal(rawConfig, &cfg); err != nil {
++			return nil, err
++		}
++		if err := json.Unmarshal(rawState, &state); err != nil {
++			return nil, err
++		}
++		if err := update(&cfg, &state); err != nil {
++			return nil, err
++		}
++		return &state, nil
++	})
++}
++
++// CronJob is one periodic protocol task. Run must honour ctx and must not
++// block the downloader lock.
++type CronJob struct {
++	Name    string
++	Every   time.Duration
++	Timeout time.Duration
++	Run     func(context.Context, TriggerSource) error
++}
++
++// CronProvider is implemented by fetcher managers that own periodic work.
++type CronProvider interface{ CronJobs(ProtocolHost) []CronJob }
++
++// ConfigNormalizer is optional. It owns protocol validation and derived fields.
++type ConfigNormalizer interface {
++	NormalizeConfig(json.RawMessage) (any, error)
++}
+--- a/internal/fetcher/stats.go
++++ b/internal/fetcher/stats.go
+@@ -0,0 +1,17 @@
++package fetcher
++
++// Stats separates protocol information that remains meaningful after a task
++// stops from telemetry that is valid only while the fetcher is active.
++// Protocols own both payload schemas; Downloader treats them as opaque values.
++type Stats struct {
++	// Snapshot is durable: it stays valid after the task stops and is persisted.
++	Snapshot any `json:"snapshot"`
++	// Runtime is transient telemetry and only kept in memory.
++	Runtime any `json:"runtime"`
++}
++
++// DownloadCounter is an optional extension for fetchers that can report how
++// many payload bytes they have received without a full Progress allocation.
++type DownloadCounter interface {
++	ReceivedBytes() int64
++}
+--- a/internal/githubmirror/config.go
++++ b/internal/githubmirror/config.go
+@@ -0,0 +1,90 @@
++// Package githubmirror rewrites GitHub URLs and executes mirrored operations.
++package githubmirror
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++)
++
++type Mirror struct {
++	Type      string `json:"type"`
++	URL       string `json:"url"`
++	IsBuiltIn bool   `json:"isBuiltIn"`
++	IsDeleted bool   `json:"isDeleted"`
++}
++type Config struct {
++	Enabled bool     `json:"enabled"`
++	Mirrors []Mirror `json:"mirrors"`
++}
++
++func DefaultConfig() *Config {
++	return &Config{Enabled: true, Mirrors: []Mirror{
++		{Type: "jsdelivr", URL: "https://fastly.jsdelivr.net/gh", IsBuiltIn: true},
++		{Type: "ghProxy", URL: "https://fastgit.cc", IsBuiltIn: true},
++		{Type: "ghProxy", URL: "https://gh-proxy.com", IsBuiltIn: true},
++		{Type: "ghProxy", URL: "https://ghfast.top", IsBuiltIn: true},
++	}}
++}
++func (c *Config) Validate() error {
++	if len(c.Mirrors) > 32 {
++		return fmt.Errorf("too many GitHub mirrors")
++	}
++	for _, mirror := range c.Mirrors {
++		u, err := url.Parse(mirror.URL)
++		if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
++			return fmt.Errorf("invalid GitHub mirror URL")
++		}
++		if mirror.Type != "jsdelivr" && mirror.Type != "ghProxy" {
++			return fmt.Errorf("invalid GitHub mirror type: %s", mirror.Type)
++		}
++	}
++	return nil
++}
++
++// Kind describes what a candidate endpoint must support.
++type Kind uint8
++
++const (
++	Resource Kind = iota
++	Repository
++)
++
++// Candidates preserves the official URL first. jsDelivr is only eligible for
++// raw source resources; Git operations use mirrors supporting Git Smart HTTP.
++// GitHub API URLs are never mirrored.
++func Candidates(c *Config, raw string, kind Kind) []string {
++	result := []string{raw}
++	u, err := url.Parse(raw)
++	if err != nil || c == nil || !c.Enabled || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
++		return result
++	}
++	if u.Host != "github.com" && u.Host != "raw.githubusercontent.com" {
++		return result
++	}
++	seen := map[string]bool{raw: true}
++	for _, mirror := range c.Mirrors {
++		if mirror.IsDeleted {
++			continue
++		}
++		var candidate string
++		switch mirror.Type {
++		case "ghProxy":
++			candidate = strings.TrimRight(mirror.URL, "/") + "/" + raw
++		case "jsdelivr":
++			if kind == Repository || u.Host != "raw.githubusercontent.com" {
++				continue
++			}
++			parts := strings.SplitN(strings.TrimPrefix(u.EscapedPath(), "/"), "/", 4)
++			if len(parts) != 4 {
++				continue
++			}
++			candidate = strings.TrimRight(mirror.URL, "/") + "/" + parts[0] + "/" + parts[1] + "@" + parts[2] + "/" + parts[3]
++		}
++		if candidate != "" && !seen[candidate] {
++			result = append(result, candidate)
++			seen[candidate] = true
++		}
++	}
++	return result
++}
+--- a/internal/githubmirror/execute.go
++++ b/internal/githubmirror/execute.go
+@@ -0,0 +1,160 @@
++package githubmirror
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++)
++
++// Options configures execution, not URL persistence. Discard releases results
++// from failed attempts and successful race losers, including partial results
++// returned together with an error. The caller owns the winning result.
++type Options[T any] struct {
++	Kind Kind
++	// Timeout limits each attempt. Zero uses 30 seconds for resources and no
++	// overall deadline for repositories, whose transport owns idle timeouts.
++	Timeout time.Duration
++	Discard func(T)
++}
++
++// Attempt must honor ctx and return a completed, validated result. Its context
++// is canceled after it returns, so live response streams must not be returned.
++// Return any partially acquired resources along with errors so Discard can
++// release them. Failed attempts must not mutate persistent business state.
++type Attempt[T any] func(context.Context, string) (T, error)
++
++const defaultTimeout = 30 * time.Second
++
++func prepare[T any](ctx context.Context, config *Config, raw string, options Options[T], attempt Attempt[T]) ([]string, time.Duration, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, 0, err
++	}
++	if raw == "" {
++		return nil, 0, errors.New("empty GitHub source URL")
++	}
++	if options.Kind != Resource && options.Kind != Repository {
++		return nil, 0, errors.New("invalid GitHub resource kind")
++	}
++	if options.Timeout < 0 {
++		return nil, 0, errors.New("invalid GitHub attempt timeout")
++	}
++	if attempt == nil {
++		return nil, 0, errors.New("GitHub mirror attempt is required")
++	}
++	if config != nil {
++		if err := config.Validate(); err != nil {
++			return nil, 0, err
++		}
++	}
++	timeout := options.Timeout
++	if timeout == 0 && options.Kind == Resource {
++		timeout = defaultTimeout
++	}
++	return Candidates(config, raw, options.Kind), timeout, nil
++}
++func invoke[T any](ctx context.Context, timeout time.Duration, candidate string, attempt Attempt[T]) (value T, err error) {
++	var cancel context.CancelFunc
++	if timeout > 0 {
++		ctx, cancel = context.WithTimeout(ctx, timeout)
++	} else {
++		ctx, cancel = context.WithCancel(ctx)
++	}
++	defer cancel()
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			err = fmt.Errorf("GitHub mirror attempt panicked: %v", recovered)
++		}
++	}()
++	value, err = attempt(ctx, candidate)
++	if err == nil {
++		err = ctx.Err()
++	}
++	return
++}
++func discard[T any](options Options[T], value T) {
++	if options.Discard != nil {
++		options.Discard(value)
++	}
++}
++
++// Race executes the official URL and eligible mirrors concurrently. The first
++// completed successful result wins; losing attempts are canceled and drained
++// before return so no temporary files or other resources outlive the call.
++// HTTP status/content validation is the attempt's responsibility.
++func Race[T any](ctx context.Context, config *Config, raw string, options Options[T], attempt Attempt[T]) (T, error) {
++	var zero T
++	candidates, timeout, err := prepare(ctx, config, raw, options, attempt)
++	if err != nil {
++		return zero, err
++	}
++	raceCtx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	type outcome struct {
++		index int
++		value T
++		err   error
++	}
++	outcomes := make(chan outcome, len(candidates))
++	for index, candidate := range candidates {
++		go func(index int, candidate string) {
++			value, err := invoke(raceCtx, timeout, candidate, attempt)
++			outcomes <- outcome{index, value, err}
++		}(index, candidate)
++	}
++	var winner T
++	won := false
++	failures := make([]error, len(candidates))
++	for range candidates {
++		outcome := <-outcomes
++		if !won && outcome.err == nil && ctx.Err() == nil {
++			winner = outcome.value
++			won = true
++			cancel()
++		} else {
++			discard(options, outcome.value)
++			if outcome.err != nil {
++				failures[outcome.index] = fmt.Errorf("GitHub source %d: %w", outcome.index+1, outcome.err)
++			}
++			if ctx.Err() != nil {
++				cancel()
++			}
++		}
++	}
++	if err := ctx.Err(); err != nil {
++		if won {
++			discard(options, winner)
++		}
++		return zero, err
++	}
++	if won {
++		return winner, nil
++	}
++	return zero, fmt.Errorf("all GitHub sources failed: %w", errors.Join(failures...))
++}
++
++// Fallback executes the official URL first, then eligible mirrors in their
++// configured order. It stops immediately on success and cleans every failure.
++func Fallback[T any](ctx context.Context, config *Config, raw string, options Options[T], attempt Attempt[T]) (T, error) {
++	var zero T
++	candidates, timeout, err := prepare(ctx, config, raw, options, attempt)
++	if err != nil {
++		return zero, err
++	}
++	failures := make([]error, 0, len(candidates))
++	for index, candidate := range candidates {
++		if err := ctx.Err(); err != nil {
++			return zero, err
++		}
++		value, err := invoke(ctx, timeout, candidate, attempt)
++		if err == nil && ctx.Err() == nil {
++			return value, nil
++		}
++		discard(options, value)
++		if parentErr := ctx.Err(); parentErr != nil {
++			return zero, parentErr
++		}
++		failures = append(failures, fmt.Errorf("GitHub source %d: %w", index+1, err))
++	}
++	return zero, fmt.Errorf("all GitHub sources failed: %w", errors.Join(failures...))
++}
+--- a/internal/protocol/bt/config.go
++++ b/internal/protocol/bt/config.go
+@@ -1,12 +1,44 @@
+ package bt
+ 
++import (
++	"time"
++
++	"github.com/GopeedLab/gopeed/internal/fetcher"
++)
++
+ type config struct {
+-	ListenPort int      `json:"listenPort"`
+-	Trackers   []string `json:"trackers"`
++	ListenPort int `json:"listenPort"`
++
++	// State carries tracker subscription bookkeeping. It is embedded so a
++	// public config update always retains the last stored section.
++	fetcher.ConfigState[state]
++
+ 	// SeedKeep is always keep seeding after downloading is complete, unless manually stopped.
+ 	SeedKeep bool `json:"seedKeep"`
+ 	// SeedRatio is the ratio of uploaded data to downloaded data to seed.
+ 	SeedRatio float64 `json:"seedRatio"`
+ 	// SeedTime is the time in seconds to seed after downloading is complete.
+ 	SeedTime int64 `json:"seedTime"`
++
++	// TrackerSubscribeURLs are tracker list subscriptions refreshed in the
++	// background. CustomTrackers are always appended and never refreshed.
++	TrackerSubscribeURLs []string `json:"trackerSubscribeUrls"`
++	AutoUpdateTrackers   bool     `json:"autoUpdateTrackers"`
++	CustomTrackers       []string `json:"customTrackers"`
++
++	// DisableDHT and DisablePEX take effect the next time the BT client starts.
++	DisableDHT bool `json:"disableDht"`
++	DisablePEX bool `json:"disablePex"`
++}
++
++type state struct {
++	TrackerSubscriptionStatuses map[string]trackerSubscriptionStatus `json:"trackerSubscriptionStatuses"`
++	TrackerSources              map[string][]string                  `json:"trackerSources"`
++	LastTrackerUpdateTime       time.Time                            `json:"lastTrackerUpdateTime"`
++}
++
++type trackerSubscriptionStatus struct {
++	Success       bool      `json:"success"`
++	TrackerCount  int       `json:"trackerCount"`
++	LastFetchTime time.Time `json:"lastFetchTime"`
+ }
 --- a/internal/protocol/bt/fetcher.go
 +++ b/internal/protocol/bt/fetcher.go
-@@ -142,13 +142,42 @@
+@@ -35,6 +35,9 @@
+ 	ctl    *controller.Controller
+ 	config *config
+ 
++	// mu guards torrent and the derived statistics so a stats sample can not
++	// race with addTorrent/safeDrop.
++	mu      sync.Mutex
+ 	torrent *torrent.Torrent
+ 	meta    *fetcher.FetcherMeta
+ 	data    *fetcherData
+@@ -76,6 +79,8 @@
+ 	cfg.Bep20 = fmt.Sprintf("-GP%s-", parseBep20())
+ 	cfg.ExtendedHandshakeClientVersion = fmt.Sprintf("Gopeed %s", base.Version)
+ 	cfg.ListenPort = f.config.ListenPort
++	cfg.NoDHT = f.config.DisableDHT
++	cfg.DisablePEX = f.config.DisablePEX
+ 	cfg.HTTPProxy = f.ctl.GetProxy(f.meta.Req.Proxy)
+ 	dnsResolver := &DnsCacheResolver{RefreshTimeout: 5 * time.Minute}
+ 	cfg.TrackerDialContext = dnsResolver.DialContext
+@@ -142,13 +147,42 @@
  func (f *Fetcher) Close() (err error) {
  	f.safeDrop()
  	f.torrentDropFunc()
@@ -68,8 +689,544 @@
  func (f *Fetcher) safeDrop() {
  	defer func() {
  		// ignore panic
+@@ -162,21 +196,10 @@
+ 	return f.meta
+ }
+ 
+-func (f *Fetcher) Stats() any {
+-	var stats torrent.TorrentStats
+-	if f.torrent != nil {
+-		stats = f.torrent.Stats()
+-	} else {
+-		stats = torrent.TorrentStats{}
+-	}
+-	return &bt.Stats{
+-		TotalPeers:       stats.TotalPeers,
+-		ActivePeers:      stats.ActivePeers,
+-		ConnectedSeeders: stats.ConnectedSeeders,
+-		SeedBytes:        f.data.SeedBytes,
+-		SeedRatio:        f.seedRadio(),
+-		SeedTime:         f.data.SeedTime,
+-	}
++func (f *Fetcher) Stats() *fetcher.Stats {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.buildStats()
+ }
+ 
+ func (f *Fetcher) Progress() fetcher.Progress {
+@@ -469,8 +492,8 @@
+ 				}
+ 			}
+ 		}
+-		if len(f.config.Trackers) > 0 {
+-			for _, tracker := range f.config.Trackers {
++		if effective := f.config.effectiveTrackers(); len(effective) > 0 {
++			for _, tracker := range effective {
+ 				trackers[tracker] = true
+ 			}
+ 		}
+@@ -581,11 +604,13 @@
+ 
+ func (fm *FetcherManager) DefaultConfig() any {
+ 	return &config{
+-		ListenPort: 0,
+-		Trackers:   []string{},
+-		SeedKeep:   false,
+-		SeedRatio:  1.0,
+-		SeedTime:   120 * 60,
++		ListenPort:           0,
++		SeedKeep:             false,
++		SeedRatio:            1.0,
++		SeedTime:             120 * 60,
++		TrackerSubscribeURLs: defaultTrackerSubscribeURLs(),
++		AutoUpdateTrackers:   true,
++		CustomTrackers:       []string{},
+ 	}
+ }
+ 
+--- a/internal/protocol/bt/stats.go
++++ b/internal/protocol/bt/stats.go
+@@ -0,0 +1,208 @@
++package bt
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/GopeedLab/gopeed/internal/fetcher"
++	"github.com/GopeedLab/gopeed/pkg/base"
++	"github.com/GopeedLab/gopeed/pkg/protocol/bt"
++	"github.com/RoaringBitmap/roaring"
++	"github.com/anacrolix/torrent"
++)
++
++// buildStats assembles the protocol statistics of the current torrent. It keeps
++// the durable snapshot (seed accounting plus the piece bitset) apart from the
++// transient runtime telemetry so the downloader can persist only the former.
++func (f *Fetcher) buildStats() *fetcher.Stats {
++	var stats torrent.TorrentStats
++	var pieceMap *base.PieceMap
++	pieceMapReady := false
++	peers := make([]*base.PeerStats, 0)
++
++	if f.torrent != nil {
++		stats = f.torrent.Stats()
++		pieceMap, pieceMapReady = buildBTPieceMap(f.torrent)
++		peers = buildBTPeers(f.torrent)
++	}
++
++	var snapshot any
++	if pieceMapReady {
++		// When completion is temporarily unknown while anacrolix restores
++		// storage or verifies pieces, the nil Snapshot tells the downloader to
++		// retain the last trusted bitset instead of replacing it with an
++		// all-empty map.
++		snapshot = &bt.StatsSnapshot{
++			SeedBytes: f.data.SeedBytes,
++			SeedRatio: f.seedRadio(),
++			SeedTime:  f.data.SeedTime,
++			PieceMap:  pieceMap.Clone(),
++		}
++	}
++	return &fetcher.Stats{
++		Snapshot: snapshot,
++		Runtime: &bt.StatsRuntime{
++			TotalPeers:        stats.TotalPeers,
++			ActivePeers:       stats.ActivePeers,
++			ConnectedSeeders:  stats.ConnectedSeeders,
++			ConnectedLeechers: stats.ActivePeers - stats.ConnectedSeeders,
++			Peers:             peers,
++		},
++	}
++}
++
++func buildBTPieceMap(t *torrent.Torrent) (pieceMap *base.PieceMap, ready bool) {
++	info := t.Info()
++	if info == nil {
++		return nil, false
++	}
++	pieceMap = base.NewPieceMap(info.NumPieces(), info.PieceLength)
++	ready = applyBTPieceRuns(pieceMap, t.PieceStateRuns())
++	return pieceMap, ready
++}
++
++func applyBTPieceRuns(pieceMap *base.PieceMap, runs []torrent.PieceStateRun) (ready bool) {
++	ready = true
++	pieceIndex := 0
++	for _, run := range runs {
++		if !run.Ok {
++			ready = false
++		}
++		completed := run.Ok && run.Complete
++		for range run.Length {
++			if pieceIndex >= pieceMap.PieceCount() {
++				return ready
++			}
++			_ = pieceMap.Update(pieceIndex, completed)
++			pieceIndex++
++		}
++	}
++	return ready && pieceIndex == pieceMap.PieceCount()
++}
++
++func buildBTPeers(t *torrent.Torrent) []*base.PeerStats {
++	connections := t.PeerConns()
++	totalPieces := 0
++	var missingWantedPieces *roaring.Bitmap
++	if info := t.Info(); info != nil {
++		totalPieces = info.NumPieces()
++		missingWantedPieces = btMissingWantedPieces(t.PieceStateRuns(), totalPieces)
++	}
++	peers := make([]*base.PeerStats, 0, len(connections))
++	for _, connection := range connections {
++		peerStats := connection.Stats()
++		peers = append(peers, &base.PeerStats{
++			Address:       safeBTPeerAddress(connection),
++			Client:        btPeerClient(connection),
++			DownloadSpeed: int64(peerStats.DownloadRate),
++			UploadSpeed:   int64(peerStats.LastWriteUploadRate),
++			PieceCount:    peerStats.RemotePieceCount,
++			Completion:    btPeerCompletion(peerStats.RemotePieceCount, totalPieces),
++			Relevance:     btPeerRelevance(connection.PeerPieces(), missingWantedPieces),
++			Source:        normalizeBTPeerSource(connection.Discovery),
++			Transport:     normalizeBTTransport(connection.Network),
++		})
++	}
++	return peers
++}
++
++func btPeerCompletion(pieceCount, totalPieces int) *float64 {
++	if totalPieces <= 0 {
++		return nil
++	}
++	if pieceCount < 0 {
++		pieceCount = 0
++	}
++	if pieceCount > totalPieces {
++		pieceCount = totalPieces
++	}
++	completion := float64(pieceCount) / float64(totalPieces)
++	return &completion
++}
++
++func btMissingWantedPieces(runs []torrent.PieceStateRun, totalPieces int) *roaring.Bitmap {
++	if totalPieces <= 0 {
++		return nil
++	}
++	missing := roaring.New()
++	pieceIndex := 0
++	for _, run := range runs {
++		if run.Priority != torrent.PiecePriorityNone && !(run.Ok && run.Complete) {
++			for i := range run.Length {
++				if pieceIndex+i < totalPieces {
++					missing.Add(uint32(pieceIndex + i))
++				}
++			}
++		}
++		pieceIndex += run.Length
++	}
++	if pieceIndex != totalPieces {
++		return nil
++	}
++	return missing
++}
++
++func btPeerRelevance(peerPieces, missingWantedPieces *roaring.Bitmap) *float64 {
++	if peerPieces == nil || missingWantedPieces == nil {
++		return nil
++	}
++	missing := missingWantedPieces.GetCardinality()
++	if missing == 0 {
++		return nil
++	}
++	relevance := float64(roaring.And(peerPieces, missingWantedPieces).GetCardinality()) / float64(missing)
++	return &relevance
++}
++
++func safeBTPeerAddress(connection *torrent.PeerConn) (address string) {
++	defer func() {
++		if recover() != nil {
++			address = ""
++		}
++	}()
++	if connection == nil || connection.RemoteAddr == nil {
++		return ""
++	}
++	return connection.RemoteAddr.String()
++}
++
++func btPeerClient(connection *torrent.PeerConn) string {
++	value := connection.PeerClientName.Load()
++	if value == nil {
++		return ""
++	}
++	return fmt.Sprint(value)
++}
++
++func normalizeBTPeerSource(source torrent.PeerSource) string {
++	switch source {
++	case torrent.PeerSourceTracker:
++		return "tracker"
++	case torrent.PeerSourceDhtGetPeers, torrent.PeerSourceDhtAnnouncePeer:
++		return "dht"
++	case torrent.PeerSourcePex:
++		return "pex"
++	case torrent.PeerSourceIncoming:
++		return "incoming"
++	case torrent.PeerSourceDirect:
++		return "direct"
++	case torrent.PeerSourceUtHolepunch:
++		return "holepunch"
++	default:
++		return "unknown"
++	}
++}
++
++func normalizeBTTransport(network string) string {
++	switch lower := strings.ToLower(network); {
++	case strings.Contains(lower, "webrtc"):
++		return "webrtc"
++	case strings.Contains(lower, "udp"):
++		// anacrolix labels uTP sockets with their underlying udp network.
++		return "utp"
++	case strings.Contains(lower, "tcp"):
++		return "tcp"
++	default:
++		return "unknown"
++	}
++}
+--- a/internal/protocol/bt/trackers.go
++++ b/internal/protocol/bt/trackers.go
+@@ -0,0 +1,266 @@
++package bt
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/url"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/GopeedLab/gopeed/internal/fetcher"
++)
++
++// maxTrackerSubscriptionSize bounds one downloaded tracker list.
++const maxTrackerSubscriptionSize = 2 << 20
++
++// maxTrackerSubscribeSources bounds how many subscriptions one config may hold.
++const maxTrackerSubscribeSources = 64
++
++func defaultTrackerSubscribeURLs() []string {
++	return []string{
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_http.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_https.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_ip.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_udp.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_ws.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
++		"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best_ip.txt",
++		"https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt",
++		"https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/best.txt",
++		"https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/http.txt",
++	}
++}
++
++func validTracker(raw string) bool {
++	u, err := url.Parse(strings.TrimSpace(raw))
++	if err != nil || u == nil || u.User != nil || u.Hostname() == "" {
++		return false
++	}
++	switch u.Scheme {
++	case "udp", "http", "https", "ws", "wss":
++		return true
++	default:
++		return false
++	}
++}
++
++// uniqueTrackers removes blanks and duplicates while preserving input order.
++func uniqueTrackers(groups ...[]string) []string {
++	seen := make(map[string]bool)
++	result := make([]string, 0)
++	for _, group := range groups {
++		for _, tracker := range group {
++			tracker = strings.TrimSpace(tracker)
++			if tracker == "" || seen[tracker] {
++				continue
++			}
++			seen[tracker] = true
++			result = append(result, tracker)
++		}
++	}
++	return result
++}
++
++// effectiveTrackers merges the user list with the last fetched subscription
++// results, so a stale subscription still contributes its cached trackers.
++func (c *config) effectiveTrackers() []string {
++	groups := [][]string{c.CustomTrackers}
++	for _, source := range c.TrackerSubscribeURLs {
++		groups = append(groups, c.State.TrackerSources[source])
++	}
++	return uniqueTrackers(groups...)
++}
++
++// NormalizeConfig validates incoming BT settings and drops state entries for
++// subscriptions the user has removed.
++func (fm *FetcherManager) NormalizeConfig(raw json.RawMessage) (any, error) {
++	cfg := fm.DefaultConfig().(*config)
++	if len(raw) > 0 {
++		if err := json.Unmarshal(raw, cfg); err != nil {
++			return nil, err
++		}
++		// 1.x kept a flat tracker list. Preserve it as custom trackers instead
++		// of silently dropping the user's configuration on upgrade.
++		var legacy struct {
++			Trackers []string `json:"trackers"`
++		}
++		if err := json.Unmarshal(raw, &legacy); err == nil && len(legacy.Trackers) > 0 && len(cfg.CustomTrackers) == 0 {
++			cfg.CustomTrackers = legacy.Trackers
++		}
++	}
++	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
++		return nil, fmt.Errorf("invalid BT listen port: %d", cfg.ListenPort)
++	}
++	if cfg.SeedRatio < 0 {
++		return nil, fmt.Errorf("invalid BT seed ratio: %v", cfg.SeedRatio)
++	}
++	if cfg.SeedTime < 0 {
++		return nil, fmt.Errorf("invalid BT seed time: %d", cfg.SeedTime)
++	}
++	if len(cfg.TrackerSubscribeURLs) > maxTrackerSubscribeSources {
++		return nil, fmt.Errorf("too many tracker subscriptions: %d", len(cfg.TrackerSubscribeURLs))
++	}
++	subscriptions := make([]string, 0, len(cfg.TrackerSubscribeURLs))
++	for _, raw := range cfg.TrackerSubscribeURLs {
++		raw = strings.TrimSpace(raw)
++		if raw == "" {
++			continue
++		}
++		u, err := url.Parse(raw)
++		if err != nil || u == nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
++			return nil, fmt.Errorf("invalid tracker subscription URL: %s", raw)
++		}
++		subscriptions = append(subscriptions, raw)
++	}
++	cfg.TrackerSubscribeURLs = uniqueTrackers(subscriptions)
++	cfg.CustomTrackers = uniqueTrackers(cfg.CustomTrackers)
++
++	keep := make(map[string]bool, len(cfg.TrackerSubscribeURLs))
++	for _, source := range cfg.TrackerSubscribeURLs {
++		keep[source] = true
++	}
++	for source := range cfg.State.TrackerSources {
++		if !keep[source] {
++			delete(cfg.State.TrackerSources, source)
++		}
++	}
++	for source := range cfg.State.TrackerSubscriptionStatuses {
++		if !keep[source] {
++			delete(cfg.State.TrackerSubscriptionStatuses, source)
++		}
++	}
++	return cfg, nil
++}
++
++// CronJobs publishes the tracker subscription refresh.
++func (fm *FetcherManager) CronJobs(host fetcher.ProtocolHost) []fetcher.CronJob {
++	return []fetcher.CronJob{{
++		Name:    "update-trackers",
++		Every:   24 * time.Hour,
++		Timeout: 90 * time.Second,
++		Run: func(ctx context.Context, source fetcher.TriggerSource) error {
++			return updateTrackers(ctx, host, source)
++		},
++	}}
++}
++
++func parseTrackers(data []byte) ([]string, error) {
++	lines := strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n")
++	trackers := make([]string, 0, len(lines))
++	for _, line := range lines {
++		tracker := strings.TrimSpace(line)
++		if tracker == "" || !validTracker(tracker) {
++			continue
++		}
++		trackers = append(trackers, tracker)
++		if len(trackers) > 20000 {
++			return nil, fmt.Errorf("too many trackers in subscription")
++		}
++	}
++	if len(trackers) == 0 {
++		return nil, fmt.Errorf("subscription contains no valid trackers")
++	}
++	return uniqueTrackers(trackers), nil
++}
++
++func updateTrackers(ctx context.Context, host fetcher.ProtocolHost, source fetcher.TriggerSource) error {
++	snapshot, err := fetcher.ReadConfig[config](host)
++	if err != nil {
++		return err
++	}
++	if (source == fetcher.TriggerScheduled && !snapshot.AutoUpdateTrackers) || len(snapshot.TrackerSubscribeURLs) == 0 {
++		return fetcher.ErrJobSkipped
++	}
++
++	urls := snapshot.TrackerSubscribeURLs
++	results := make([][]string, len(urls))
++	statuses := make([]trackerSubscriptionStatus, len(urls))
++	var wg sync.WaitGroup
++	slots := make(chan struct{}, 4)
++	for index, address := range urls {
++		index, address := index, address
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			slots <- struct{}{}
++			defer func() { <-slots }()
++			status := trackerSubscriptionStatus{LastFetchTime: time.Now().UTC()}
++			body, fetchErr := host.Fetch(ctx, address, maxTrackerSubscriptionSize, func(data []byte) error {
++				_, err := parseTrackers(data)
++				return err
++			})
++			if fetchErr != nil {
++				statuses[index] = status
++				return
++			}
++			trackers, parseErr := parseTrackers(body)
++			if parseErr != nil {
++				statuses[index] = status
++				return
++			}
++			status.Success = true
++			status.TrackerCount = len(trackers)
++			results[index] = trackers
++			statuses[index] = status
++		}()
++	}
++	wg.Wait()
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++
++	var effective []string
++	err = fetcher.UpdateState[config, state](host, func(current *config, currentState *state) error {
++		if !slices.Equal(current.TrackerSubscribeURLs, snapshot.TrackerSubscribeURLs) {
++			return fetcher.ErrConfigChanged
++		}
++		if currentState.TrackerSources == nil {
++			currentState.TrackerSources = make(map[string][]string)
++		}
++		if currentState.TrackerSubscriptionStatuses == nil {
++			currentState.TrackerSubscriptionStatuses = make(map[string]trackerSubscriptionStatus)
++		}
++		for index, address := range urls {
++			currentState.TrackerSubscriptionStatuses[address] = statuses[index]
++			if results[index] != nil {
++				currentState.TrackerSources[address] = results[index]
++			}
++		}
++		currentState.LastTrackerUpdateTime = time.Now().UTC()
++		effective = current.effectiveTrackers()
++		return nil
++	})
++	if err != nil {
++		return err
++	}
++	applyTrackers(effective)
++	return nil
++}
++
++// applyTrackers appends newly discovered trackers to every active non-private
++// torrent. Private torrents never receive external trackers.
++func applyTrackers(trackers []string) {
++	if len(trackers) == 0 {
++		return
++	}
++	lock.Lock()
++	defer lock.Unlock()
++	if client == nil {
++		return
++	}
++	announce := make([][]string, 0, len(trackers))
++	for _, tracker := range trackers {
++		announce = append(announce, []string{tracker})
++	}
++	for _, t := range client.Torrents() {
++		info := t.Info()
++		if info == nil || (info.Private != nil && *info.Private) {
++			continue
++		}
++		t.AddTrackers(announce)
++	}
++}
 --- a/internal/protocol/ed2k/config.go
-+++ /dev/null
++++ b/internal/protocol/ed2k/config.go
 @@ -1,15 +0,0 @@
 -package ed2k
 -
@@ -87,7 +1244,7 @@
 -	NodesDat   string `json:"nodesDat"`
 -}
 --- a/internal/protocol/ed2k/fetcher.go
-+++ /dev/null
++++ b/internal/protocol/ed2k/fetcher.go
 @@ -1,505 +0,0 @@
 -package ed2k
 -
@@ -595,7 +1752,7 @@
 -	}
 -}
 --- a/internal/protocol/ed2k/fetcher_test.go
-+++ /dev/null
++++ b/internal/protocol/ed2k/fetcher_test.go
 @@ -1,42 +0,0 @@
 -package ed2k
 -
@@ -639,6 +1796,248 @@
 -		t.Fatalf("ParseName() = %q, want %q", got, want)
 -	}
 -}
+--- a/internal/protocol/http/fetcher.go
++++ b/internal/protocol/http/fetcher.go
+@@ -2,8 +2,13 @@
+ 
+ import (
+ 	"context"
++	"crypto/md5"
++	"crypto/sha1"
++	"crypto/sha256"
++	"encoding/hex"
+ 	"errors"
+ 	"fmt"
++	"hash"
+ 	"io"
+ 	"net/http"
+ 	"net/url"
+@@ -268,6 +273,10 @@
+ 	// Resolve connection control
+ 	resolveCtx    context.Context
+ 	resolveCancel context.CancelFunc
++
++	// checksumFailed marks that the last completed download failed checksum
++	// verification, so the next retry must force a full redownload.
++	checksumFailed atomic.Bool
+ }
+ 
+ func (f *Fetcher) Setup(ctl *controller.Controller) {
+@@ -330,6 +339,10 @@
+ 			extra.Connections = 1
+ 		}
+ 	}
++	if err := extra.Checksum.Validate(); err != nil {
++		f.setState(stateError)
++		return err
++	}
+ 
+ 	f.setState(stateResolving)
+ 
+@@ -614,15 +627,33 @@
+ 		default:
+ 		}
+ 
++		// On a checksum mismatch the bytes on disk are known wrong, so every
++		// connection must be reset and the file truncated; resuming from bad
++		// data can never converge.
++		fullRedownload := f.checksumFailed.Swap(false)
++		if fullRedownload {
++			if err := os.Truncate(f.meta.SingleFilepath(), 0); err != nil && !os.IsNotExist(err) {
++				return err
++			}
++			f.resolveDataPos.Store(0)
++		}
++
+ 		f.connMu.Lock()
+ 		for _, conn := range f.connections {
+-			// Reset connections that can be retried
+-			if !conn.Completed && conn.State != connCompleted {
++			// On a normal error, only reset connections that didn't finish.
++			// "Completed" only means the download loop finished, not that the
++			// bytes were verified correct.
++			shouldReset := fullRedownload || (!conn.Completed && conn.State != connCompleted)
++			if shouldReset {
+ 				f.resetConnectionForRestart(conn)
+ 				conn.State = connNotStarted
+ 				conn.failed = false
+ 				conn.retryTimes = 0
+ 				conn.lastErr = nil
++				if fullRedownload {
++					conn.Completed = false
++					conn.Downloaded = 0
++				}
+ 			}
+ 		}
+ 		f.connMu.Unlock()
+@@ -798,8 +829,13 @@
+ 			}
+ 			f.fileMu.Unlock()
+ 
+-			f.setState(stateDone)
+-			f.doneCh <- nil
++			err := f.verifyChecksum()
++			if err != nil {
++				f.setState(stateError)
++			} else {
++				f.setState(stateDone)
++			}
++			f.doneCh <- err
+ 			return
+ 		}
+ 
+@@ -1555,10 +1591,15 @@
+ 	}
+ 	f.fileMu.Unlock()
+ 
+-	if finalErr != nil {
+-		f.setState(stateError)
++	if finalErr == nil {
++		if chkErr := f.verifyChecksum(); chkErr != nil {
++			finalErr = chkErr
++			f.setState(stateError)
++		} else {
++			f.setState(stateDone)
++		}
+ 	} else {
+-		f.setState(stateDone)
++		f.setState(stateError)
+ 	}
+ 
+ 	select {
+@@ -1567,6 +1608,48 @@
+ 	}
+ }
+ 
++// verifyChecksum checks the completed single file against the expected hash.
++// A mismatch is marked so the next start forces a full redownload: the bytes on
++// disk are known bad, so resuming from them can never converge.
++func (f *Fetcher) verifyChecksum() error {
++	if f.meta == nil || f.meta.Opts == nil {
++		return nil
++	}
++	extra, ok := f.meta.Opts.Extra.(*fhttp.OptsExtra)
++	if !ok || extra == nil || extra.Checksum.IsEmpty() {
++		return nil
++	}
++	chk := extra.Checksum
++	algo, supported := chk.NormalizedAlgorithm()
++	if !supported {
++		return fmt.Errorf("unsupported checksum algorithm: %s", chk.Algorithm)
++	}
++	var h hash.Hash
++	switch algo {
++	case "md5":
++		h = md5.New()
++	case "sha1":
++		h = sha1.New()
++	case "sha256":
++		h = sha256.New()
++	}
++	file, err := os.Open(f.meta.SingleFilepath())
++	if err != nil {
++		return fmt.Errorf("open file for checksum verification failed: %w", err)
++	}
++	defer file.Close()
++	if _, err := io.CopyBuffer(h, file, make([]byte, 64*1024)); err != nil {
++		return fmt.Errorf("calculate checksum failed: %w", err)
++	}
++	actual := hex.EncodeToString(h.Sum(nil))
++	expected := strings.ToLower(strings.TrimSpace(chk.Expected))
++	if actual != expected {
++		f.checksumFailed.Store(true)
++		return fmt.Errorf("checksum mismatch: expected %s, got %s", expected, actual)
++	}
++	return nil
++}
++
+ func (f *Fetcher) checkCompletion() bool {
+ 	// Check if all data has been downloaded
+ 	f.connMu.Lock()
+@@ -1720,22 +1803,64 @@
+ 	return f.meta
+ }
+ 
+-func (f *Fetcher) Stats() any {
++func (f *Fetcher) Stats() *fetcher.Stats {
+ 	f.connMu.Lock()
+ 	defer f.connMu.Unlock()
+ 
+-	statsConnections := make([]*fhttp.StatsConnection, 0)
++	terminal := f.getState() == stateDone
++	connectionCount := len(f.connections)
++	prefetched := f.resolveDataPos.Load()
++	if connectionCount == 0 {
++		if terminal && f.meta != nil && f.meta.Res != nil && f.meta.Res.Size > prefetched {
++			prefetched = f.meta.Res.Size
++		}
++		if prefetched > 0 {
++			connectionCount = 1
++		}
++	}
++	connectionTotal := f.averageConnectionTotal(connectionCount)
++
++	statsConnections := make([]*fhttp.StatsConnection, 0, connectionCount)
+ 	for _, connection := range f.connections {
++		completed := connection.Completed || connection.State == connCompleted
++		if terminal && !connection.failed {
++			// A finished task has verified every byte it kept on disk, so a
++			// connection that never reached connCompleted is still complete.
++			completed = true
++		}
+ 		statsConnections = append(statsConnections, &fhttp.StatsConnection{
+ 			Downloaded: connection.Downloaded,
+-			Completed:  connection.Completed,
++			Total:      connectionTotal,
++			Completed:  completed,
+ 			Failed:     connection.failed,
+ 			RetryTimes: connection.retryTimes,
+ 		})
+ 	}
+-	return &fhttp.Stats{
+-		Connections: statsConnections,
++	if len(statsConnections) == 0 && prefetched > 0 {
++		statsConnections = append(statsConnections, &fhttp.StatsConnection{
++			Downloaded: prefetched,
++			Total:      connectionTotal,
++			Completed:  terminal,
++		})
++	}
++	return &fetcher.Stats{
++		Snapshot: &fhttp.Stats{
++			Connections: statsConnections,
++		},
++	}
++}
++
++// averageConnectionTotal reports how many bytes each connection is expected to
++// carry, rounded up so the per-connection totals cover the whole resource.
++func (f *Fetcher) averageConnectionTotal(connectionCount int) int64 {
++	if f.meta == nil || f.meta.Res == nil || f.meta.Res.Size <= 0 || connectionCount <= 0 {
++		return 0
++	}
++	total := f.meta.Res.Size / int64(connectionCount)
++	if f.meta.Res.Size%int64(connectionCount) != 0 {
++		total++
+ 	}
++	return total
+ }
+ 
+ func (f *Fetcher) Progress() fetcher.Progress {
+--- a/pkg/base/github_mirror.go
++++ b/pkg/base/github_mirror.go
+@@ -0,0 +1,11 @@
++package base
++
++import "github.com/GopeedLab/gopeed/internal/githubmirror"
++
++// Preserve downloader configuration type names and the existing JSON schema.
++type GithubMirror = githubmirror.Mirror
++type GithubMirrorConfig = githubmirror.Config
++
++func DefaultGithubMirrorConfig() *GithubMirrorConfig {
++	return githubmirror.DefaultConfig()
++}
 --- a/pkg/base/model.go
 +++ b/pkg/base/model.go
 @@ -4,6 +4,8 @@
@@ -650,10 +2049,13 @@
  	"sync"
  	"time"
  
-@@ -118,6 +120,13 @@
+@@ -118,6 +120,16 @@
  	SelectFiles []int `json:"selectFiles"`
  	// Extra info for specific fetcher
  	Extra any `json:"extra"`
++	// Size is the size of the resource when it is already known before the
++	// task is resolved, so the runtime status can report a total earlier.
++	Size int64 `json:"size,omitempty"`
 +	// Rename is the name the download result gets once the download is done.
 +	//
 +	// It is a bare file name (no directory separator). For a single file task the
@@ -664,13 +2066,29 @@
  }
  
  func (o *Options) InitSelectFiles(fileSize int) {
-@@ -188,6 +197,35 @@
+@@ -167,9 +179,14 @@
+ type CreateTaskBatch struct {
+ 	Reqs []*CreateTaskBatchItem `json:"reqs"`
+ 	Opts *Options               `json:"opts"`
++	// Group bundles every created task into one task group card, so a batch
++	// link dump shows up as a single entry instead of dozens of rows.
++	Group     bool   `json:"group"`
++	GroupName string `json:"groupName"`
+ }
+ 
+ type CreateTaskBatchItem struct {
++	Rid  string   `json:"rid,omitempty"`
+ 	Req  *Request `json:"req"`
+ 	Opts *Options `json:"opts"`
+ }
+@@ -188,6 +205,36 @@
  	AutoTorrent                *AutoTorrentConfig     `json:"autoTorrent"`                // AutoTorrent is the auto torrent task creation configuration
  	Archive                    *ArchiveConfig         `json:"archive"`                    // Archive is the archive extraction configuration
  	AutoDeleteMissingFileTasks bool                   `json:"autoDeleteMissingFileTasks"` // AutoDeleteMissingFileTasks enables automatic deletion of tasks with missing files
 +	PathMappings               []PathMapping          `json:"pathMappings"`               // PathMappings rewrites incoming download directories to real on-disk directories
 +	SeedAutoRemove             *SeedAutoRemoveConfig  `json:"seedAutoRemove"`             // SeedAutoRemove drops finished BT tasks that have seeded enough
 +	ResumeOnStart              *bool                  `json:"resumeOnStart"`              // ResumeOnStart continues unfinished tasks after a restart
++	GithubMirror               *GithubMirrorConfig    `json:"githubMirror"`               // GithubMirror rewrites GitHub URLs through mirrors
 +}
 +
 +// SeedAutoRemoveConfig drops a finished BT task from the list once it has
@@ -700,7 +2118,7 @@
  }
  
  func (cfg *DownloaderStoreConfig) Init() *DownloaderStoreConfig {
-@@ -200,6 +238,18 @@
+@@ -200,6 +247,18 @@
  	if cfg.Proxy == nil {
  		cfg.Proxy = &DownloaderProxyConfig{}
  	}
@@ -719,7 +2137,7 @@
  	if cfg.Webhook == nil {
  		cfg.Webhook = &WebhookConfig{}
  	}
-@@ -218,9 +268,58 @@
+@@ -218,9 +277,61 @@
  			DeleteAfterExtract: false,
  		}
  	}
@@ -734,6 +2152,9 @@
 +		// unfinished task sitting in the paused state.
 +		def := true
 +		cfg.ResumeOnStart = &def
++	}
++	if cfg.GithubMirror == nil {
++		cfg.GithubMirror = DefaultGithubMirrorConfig()
 +	}
  	return cfg
  }
@@ -778,17 +2199,20 @@
  func (cfg *DownloaderStoreConfig) Merge(beforeCfg *DownloaderStoreConfig) *DownloaderStoreConfig {
  	if beforeCfg == nil {
  		return cfg
-@@ -252,6 +351,9 @@
+@@ -252,6 +363,12 @@
  	if cfg.Archive == nil {
  		cfg.Archive = beforeCfg.Archive
  	}
 +	if cfg.PathMappings == nil {
 +		cfg.PathMappings = beforeCfg.PathMappings
 +	}
++	if cfg.GithubMirror == nil {
++		cfg.GithubMirror = beforeCfg.GithubMirror
++	}
  	return cfg
  }
  
-@@ -277,10 +379,26 @@
+@@ -277,10 +394,26 @@
  type ArchiveConfig struct {
  	AutoExtract        bool `json:"autoExtract"`        // AutoExtract enables automatic extraction of archives after download
  	DeleteAfterExtract bool `json:"deleteAfterExtract"` // DeleteAfterExtract deletes the archive after successful extraction
@@ -815,7 +2239,7 @@
  	// System is the flag that use system proxy
  	System bool   `json:"system"`
  	Scheme string `json:"scheme"`
-@@ -289,8 +407,80 @@
+@@ -289,8 +422,80 @@
  	Pwd    string `json:"pwd"`
  }
  
@@ -897,7 +2321,7 @@
  		return nil
  	}
  	if cfg.System {
-@@ -305,7 +495,8 @@
+@@ -305,7 +510,8 @@
  
  // ToUrl returns the proxy url, just for git clone
  func (cfg *DownloaderProxyConfig) ToUrl() *url.URL {
@@ -938,7 +2362,208 @@
  			if got := cfg.Init(); !reflect.DeepEqual(got, tt.want) {
  				t.Errorf("Init() = %v, want %v", got, tt.want)
  			}
---- /dev/null
+--- a/pkg/base/piece_map.go
++++ b/pkg/base/piece_map.go
+@@ -0,0 +1,198 @@
++package base
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math/bits"
++)
++
++const (
++	// PieceMapEncoding identifies the one-bit wire format used by PieceMap.
++	// One byte stores eight ordered pieces, least-significant bit first: piece
++	// 0 uses bit 0, piece 1 uses bit 1, and so on. A set bit means the piece is
++	// locally complete and verified; a clear bit means it is not complete.
++	PieceMapEncoding = "bitset-v1"
++
++	piecesPerByte = 8
++)
++
++var ErrPieceIndexOutOfRange = errors.New("piece index out of range")
++
++// PieceMap stores the verified completion state of ordered pieces as a bitset.
++// It deliberately excludes scheduler states such as downloading, hashing and
++// failed: those states are transient and are not stable across pause/restart.
++//
++// Fields are private so PieceCount, CompletedPieces and packed bytes remain
++// consistent. Use Add, Delete, Update and Get for mutation, and Bytes when a
++// binary copy is required. JSON serializes Data as Base64.
++type PieceMap struct {
++	pieceCount      int
++	pieceSize       int64
++	completedPieces int
++	data            []byte
++}
++
++// NewPieceMap creates a map containing pieceCount incomplete pieces.
++func NewPieceMap(pieceCount int, pieceSize int64) *PieceMap {
++	if pieceCount < 0 {
++		pieceCount = 0
++	}
++	return &PieceMap{
++		pieceCount: pieceCount,
++		pieceSize:  pieceSize,
++		data:       make([]byte, packedPieceByteCount(pieceCount)),
++	}
++}
++
++// NewPieceMapFromBytes restores a bitset-v1 map. Input bytes are copied and
++// unused high bits in the last byte are cleared.
++func NewPieceMapFromBytes(pieceCount int, pieceSize int64, data []byte) (*PieceMap, error) {
++	if pieceCount < 0 {
++		return nil, fmt.Errorf("%w: negative piece count", ErrPieceIndexOutOfRange)
++	}
++	expectedBytes := packedPieceByteCount(pieceCount)
++	if len(data) != expectedBytes {
++		return nil, fmt.Errorf("invalid piece data length: got %d, want %d", len(data), expectedBytes)
++	}
++
++	pieceMap := &PieceMap{
++		pieceCount: pieceCount,
++		pieceSize:  pieceSize,
++		data:       append([]byte(nil), data...),
++	}
++	pieceMap.clearUnusedBits()
++	for _, value := range pieceMap.data {
++		pieceMap.completedPieces += bits.OnesCount8(value)
++	}
++	return pieceMap, nil
++}
++
++// Clone returns an independent ordered snapshot.
++func (m *PieceMap) Clone() *PieceMap {
++	if m == nil {
++		return nil
++	}
++	return &PieceMap{
++		pieceCount:      m.pieceCount,
++		pieceSize:       m.pieceSize,
++		completedPieces: m.completedPieces,
++		data:            append([]byte(nil), m.data...),
++	}
++}
++
++// Add appends a piece while preserving all existing indexes.
++func (m *PieceMap) Add(completed bool) {
++	if m.pieceCount%piecesPerByte == 0 {
++		m.data = append(m.data, 0)
++	}
++	m.pieceCount++
++	if completed {
++		m.setCompleted(m.pieceCount-1, true)
++		m.completedPieces++
++	}
++}
++
++// Delete removes a piece and shifts every following piece one index left.
++func (m *PieceMap) Delete(index int) error {
++	if !m.validIndex(index) {
++		return ErrPieceIndexOutOfRange
++	}
++	if m.completedAt(index) {
++		m.completedPieces--
++	}
++	for current := index; current < m.pieceCount-1; current++ {
++		m.setCompleted(current, m.completedAt(current+1))
++	}
++	m.pieceCount--
++	m.data = m.data[:packedPieceByteCount(m.pieceCount)]
++	m.clearUnusedBits()
++	return nil
++}
++
++// Update changes whether the piece at index is complete and verified.
++func (m *PieceMap) Update(index int, completed bool) error {
++	if !m.validIndex(index) {
++		return ErrPieceIndexOutOfRange
++	}
++	previous := m.completedAt(index)
++	if previous == completed {
++		return nil
++	}
++	if completed {
++		m.completedPieces++
++	} else {
++		m.completedPieces--
++	}
++	m.setCompleted(index, completed)
++	return nil
++}
++
++// Get reports whether the exact piece index is complete and verified.
++func (m *PieceMap) Get(index int) (bool, error) {
++	if !m.validIndex(index) {
++		return false, ErrPieceIndexOutOfRange
++	}
++	return m.completedAt(index), nil
++}
++
++// Bytes returns an independent copy of the packed bitset-v1 bytes.
++func (m *PieceMap) Bytes() []byte {
++	return append([]byte(nil), m.data...)
++}
++
++func (m *PieceMap) PieceCount() int      { return m.pieceCount }
++func (m *PieceMap) PieceSize() int64     { return m.pieceSize }
++func (m *PieceMap) CompletedPieces() int { return m.completedPieces }
++
++// MarshalJSON publishes the compact bytes without exposing mutable storage.
++func (m PieceMap) MarshalJSON() ([]byte, error) {
++	type pieceMapJSON struct {
++		Encoding        string `json:"encoding"`
++		PieceCount      int    `json:"pieceCount"`
++		PieceSize       int64  `json:"pieceSize"`
++		CompletedPieces int    `json:"completedPieces"`
++		Data            []byte `json:"data"`
++	}
++	return json.Marshal(pieceMapJSON{
++		Encoding:        PieceMapEncoding,
++		PieceCount:      m.pieceCount,
++		PieceSize:       m.pieceSize,
++		CompletedPieces: m.completedPieces,
++		Data:            m.data,
++	})
++}
++
++func (m *PieceMap) validIndex(index int) bool {
++	return m != nil && index >= 0 && index < m.pieceCount
++}
++
++func (m *PieceMap) completedAt(index int) bool {
++	byteIndex, mask := piecePosition(index)
++	return m.data[byteIndex]&mask != 0
++}
++
++func (m *PieceMap) setCompleted(index int, completed bool) {
++	byteIndex, mask := piecePosition(index)
++	if completed {
++		m.data[byteIndex] |= mask
++	} else {
++		m.data[byteIndex] &^= mask
++	}
++}
++
++func (m *PieceMap) clearUnusedBits() {
++	if m.pieceCount == 0 || m.pieceCount%piecesPerByte == 0 {
++		return
++	}
++	usedBits := uint(m.pieceCount % piecesPerByte)
++	m.data[len(m.data)-1] &= byte(1<<usedBits) - 1
++}
++
++func piecePosition(index int) (byteIndex int, mask byte) {
++	return index / piecesPerByte, byte(1 << uint(index%piecesPerByte))
++}
++
++func packedPieceByteCount(pieceCount int) int {
++	return (pieceCount + piecesPerByte - 1) / piecesPerByte
++}
+--- a/pkg/base/proxy_test.go
 +++ b/pkg/base/proxy_test.go
 @@ -0,0 +1,88 @@
 +package base
@@ -1029,9 +2654,40 @@
 +		t.Errorf("all without host should be nil, got %v", u)
 +	}
 +}
+--- a/pkg/base/stats.go
++++ b/pkg/base/stats.go
+@@ -0,0 +1,21 @@
++package base
++
++// PeerStats is the common row returned by protocols that expose connected
++// peers. Speeds contain payload bytes per second rather than protocol overhead.
++type PeerStats struct {
++	Address       string `json:"address"`
++	Client        string `json:"client"`
++	DownloadSpeed int64  `json:"downloadSpeed"`
++	UploadSpeed   int64  `json:"uploadSpeed"`
++	PieceCount    int    `json:"pieceCount"`
++	// Completion is the known remote data completion ratio in the range 0–1.
++	// It is omitted when a protocol cannot determine the remote total.
++	Completion *float64 `json:"completion,omitempty"`
++	// Relevance is the ratio of locally wanted, missing pieces that this peer
++	// claims to have. It is omitted when the local missing set is unavailable or empty.
++	Relevance *float64 `json:"relevance,omitempty"`
++	Source    string   `json:"source"`
++	// Transport is the active connection transport, for example tcp or utp.
++	// It is intentionally separate from Source, which describes peer discovery.
++	Transport string `json:"transport"`
++}
 --- a/pkg/download/downloader.go
 +++ b/pkg/download/downloader.go
-@@ -7,6 +7,7 @@
+@@ -1,12 +1,14 @@
+ package download
+ 
+ import (
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"math"
  	gohttp "net/http"
  	"net/url"
  	"os"
@@ -1039,7 +2695,32 @@
  	"path/filepath"
  	"runtime/debug"
  	"sort"
-@@ -111,6 +112,10 @@
+@@ -29,6 +31,12 @@
+ const (
+ 	// task info bucket
+ 	bucketTask = "task"
++	// task group bucket
++	bucketTaskGroup = "task_group"
++	// task statistics snapshot bucket
++	bucketTaskStats = "task_stats"
++	// protocol job state bucket
++	bucketProtocolJobs = "protocol_jobs"
+ 	// task download data bucket
+ 	bucketSave = "save"
+ 	// protocol-level shared client state bucket
+@@ -101,6 +109,11 @@
+ 	watchedTasks sync.Map
+ 	listener     Listener
+ 
++	// groups holds the task groups created by batch requests.
++	groups map[string]*TaskGroup
++	// protocolJobs runs periodic per-protocol jobs (tracker subscriptions...).
++	protocolJobs *protocolJobScheduler
++
+ 	lock               *sync.Mutex
+ 	fetcherMapLock     *sync.RWMutex
+ 	checkDuplicateLock *sync.Mutex
+@@ -111,6 +124,10 @@
  	claimedExtractions sync.Map
  
  	extensions []*Extension
@@ -1050,7 +2731,24 @@
  }
  
  func NewDownloader(cfg *DownloaderConfig) *Downloader {
-@@ -183,6 +188,9 @@
+@@ -124,6 +141,7 @@
+ 		fetcherCache: make(map[string]fetcher.Fetcher),
+ 		waitTasks:    make([]*Task, 0),
+ 		storage:      cfg.Storage,
++		groups:       make(map[string]*TaskGroup),
+ 
+ 		lock:               &sync.Mutex{},
+ 		fetcherMapLock:     &sync.RWMutex{},
+@@ -143,7 +161,7 @@
+ 
+ func (d *Downloader) Setup() error {
+ 	// setup storage
+-	if err := d.storage.Setup([]string{bucketTask, bucketSave, bucketProtocolState, bucketConfig, bucketExtension, bucketExtensionStorage}); err != nil {
++	if err := d.storage.Setup([]string{bucketTask, bucketTaskGroup, bucketSave, bucketTaskStats, bucketProtocolState, bucketProtocolJobs, bucketConfig, bucketExtension, bucketExtensionStorage}); err != nil {
+ 		return err
+ 	}
+ 	// load config from storage
+@@ -183,6 +201,9 @@
  	if tasks == nil {
  		tasks = make([]*Task, 0)
  	} else {
@@ -1060,7 +2758,7 @@
  		for i := len(tasks) - 1; i >= 0; i-- {
  			task := tasks[i]
  			// Remove broken tasks
-@@ -193,9 +201,13 @@
+@@ -193,9 +214,13 @@
  			d.assignFetcherManager(task)
  			initTask(task)
  			if task.Status != base.DownloadStatusDone && task.Status != base.DownloadStatusError {
@@ -1074,7 +2772,32 @@
  	}
  	d.tasks = tasks
  	// sort by create time
-@@ -216,6 +228,11 @@
+@@ -213,9 +238,37 @@
+ 	}
+ 	d.extensions = extensions
+ 
++	// load task groups and reattach every task to its group
++	var groups []*TaskGroup
++	if err = d.storage.List(bucketTaskGroup, &groups); err != nil {
++		return err
++	}
++	for _, group := range groups {
++		if group == nil {
++			continue
++		}
++		d.groups[group.ID] = group
++	}
++	for _, task := range d.tasks {
++		if task.ParentID == "" {
++			continue
++		}
++		if _, ok := d.groups[task.ParentID]; !ok {
++			// The group was deleted but the task survived; keep the task as a
++			// standalone entry instead of pointing at a missing group.
++			task.ParentID = ""
++		}
++	}
++
  	// Auto-cleanup non-existing tasks on startup
  	d.cleanupNonExistingTasks()
  
@@ -1082,11 +2805,27 @@
 +	// background loop that drops BT tasks which have seeded long enough.
 +	d.startResumeOnStart(d.resumeOnStartIDs)
 +	d.startSeedAutoRemove()
++	d.startProtocolJobs()
 +
  	// handle upload
  	go func() {
  		for _, task := range d.tasks {
-@@ -343,18 +360,30 @@
+@@ -268,6 +321,14 @@
+ 						}
+ 						d.emit(EventKeyProgress, task)
+ 
++						// Stats are pulled on the same cadence as speed so
++						// fetchers stay storage-agnostic. Runtime is refreshed
++						// in memory every tick, while only a changed durable
++						// Snapshot reaches bucketTaskStats.
++						if err := d.captureTaskStats(task, true, false); err != nil {
++							d.Logger.Warn().Err(err).Msgf("persist task stats failed, task id: %s", task.ID)
++						}
++
+ 						// store fetcher progress when download/upload data changed
+ 						if !downloadDataChanged && !uploadDataChanged {
+ 							return
+@@ -343,18 +404,30 @@
  	ctl.GetConfig = func(v any) {
  		d.getProtocolConfig(fm.Name(), v)
  	}
@@ -1126,7 +2865,328 @@
  		}
  	}
  	fetcher.Setup(ctl)
-@@ -1025,6 +1054,11 @@
+@@ -464,20 +537,71 @@
+ 	return d.doCreate(fetcher, initOpt)
+ }
+ 
+-func (d *Downloader) CreateDirectBatch(req *base.CreateTaskBatch) (taskId []string, err error) {
+-	taskIds := make([]string, 0)
++func (d *Downloader) CreateDirectBatch(req *base.CreateTaskBatch) (result *CreateTaskBatchResult, err error) {
++	result = &CreateTaskBatchResult{TaskIDs: make([]string, 0, len(req.Reqs))}
++	if len(req.Reqs) == 0 {
++		return result, nil
++	}
++
++	// A batch can be grouped so a folder of links shows up as one card. The
++	// group directory becomes the default download path of every member task.
++	var group *TaskGroup
++	if req.Group {
++		parentPath := ""
++		if req.Opts != nil {
++			parentPath = req.Opts.Path
++		}
++		group, err = d.createTaskGroup(req.GroupName, parentPath)
++		if err != nil {
++			return nil, err
++		}
++		result.ParentID = group.ID
++	}
++
+ 	for _, ir := range req.Reqs {
+ 		opts := ir.Opts
++		if opts == nil && req.Opts != nil {
++			opts = req.Opts.Clone()
++		} else if opts != nil {
++			opts = opts.Clone()
++		}
+ 		if opts == nil {
+-			opts = req.Opts
++			opts = &base.Options{}
++		}
++		if group != nil && opts.Path == "" && (req.Opts == nil || req.Opts.Path == "") {
++			opts.Path = group.Path
++		}
++
++		var taskID string
++		if ir.Rid != "" {
++			taskID, err = d.Create(ir.Rid)
++			if err == nil && group != nil {
++				d.attachTaskGroup(taskID, group.ID)
++			}
++		} else {
++			taskID, err = d.CreateDirect(ir.Req, opts)
++			if err == nil && group != nil {
++				d.attachTaskGroup(taskID, group.ID)
++			}
+ 		}
+-		taskId, err := d.CreateDirect(ir.Req, opts.Clone())
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		taskIds = append(taskIds, taskId)
++		result.TaskIDs = append(result.TaskIDs, taskID)
++	}
++	return result, nil
++}
++
++// attachTaskGroup links a freshly created task to its group and persists it.
++func (d *Downloader) attachTaskGroup(taskID, groupID string) {
++	task := d.GetTask(taskID)
++	if task == nil {
++		return
++	}
++	task.ParentID = groupID
++	if err := d.storage.Put(bucketTask, task.ID, task.clone()); err != nil {
++		d.Logger.Warn().Err(err).Msgf("attach task group failed, task id: %s", task.ID)
+ 	}
+-	return taskIds, nil
+ }
+ 
+ func (d *Downloader) Create(rrId string) (taskId string, err error) {
+@@ -495,6 +619,24 @@
+ 	return d.doCreate(fetcher, nil)
+ }
+ 
++// ReleaseResolve drops one cached resolve result so the client can free it
++// explicitly instead of relying on the create call. Releasing an unknown id is
++// a no-op, which keeps the endpoint idempotent.
++func (d *Downloader) ReleaseResolve(rrId string) {
++	d.fetcherMapLock.Lock()
++	fetcher, ok := d.fetcherCache[rrId]
++	delete(d.fetcherCache, rrId)
++	d.fetcherMapLock.Unlock()
++	if !ok || fetcher == nil {
++		return
++	}
++	// Resolve holds an open session (torrent metadata, HTTP connection); close
++	// it so the memory and sockets go away right now.
++	if err := fetcher.Close(); err != nil {
++		d.Logger.Warn().Err(err).Msgf("release resolve fetcher failed: %s", rrId)
++	}
++}
++
+ // Patch modifies task-specific data based on the protocol.
+ // For HTTP protocol, it can modify Request info.
+ // For BT protocol, it can modify SelectFiles.
+@@ -681,8 +823,46 @@
+ 		return d.deleteAll(force)
+ 	}
+ 
++	// A filter id may name a task group instead of a task. Expand those first,
++	// otherwise "delete this batch card" selects nothing and silently no-ops.
++	groupIDs := make([]string, 0)
++	groupSeen := make(map[string]bool)
++	for _, id := range filter.IDs {
++		if _, ok := d.groups[id]; ok && !groupSeen[id] {
++			groupSeen[id] = true
++			groupIDs = append(groupIDs, id)
++		}
++	}
++	if len(groupIDs) > 0 {
++		members := make([]string, 0, len(filter.IDs))
++		for _, id := range filter.IDs {
++			if !groupSeen[id] {
++				members = append(members, id)
++			}
++		}
++		for _, task := range d.tasks {
++			if task.ParentID != "" && groupSeen[task.ParentID] {
++				members = append(members, task.ID)
++			}
++		}
++		filter = &TaskFilter{IDs: members, Statuses: filter.Statuses, NotStatuses: filter.NotStatuses}
++	}
++
+ 	deleteTasks := d.GetTasksByFilter(filter)
++	// Deleting a group id removes every task that belongs to it, so a batch
++	// card can be dismissed in one request.
++	selected := make(map[string]bool, len(deleteTasks))
++	for _, task := range deleteTasks {
++		selected[task.ID] = true
++	}
++	for _, task := range d.tasks {
++		if task.ParentID != "" && selected[task.ParentID] && !selected[task.ID] {
++			selected[task.ID] = true
++			deleteTasks = append(deleteTasks, task)
++		}
++	}
+ 	if len(deleteTasks) == 0 {
++		d.cleanupTaskGroups(groupIDs, force)
+ 		return
+ 	}
+ 
+@@ -691,6 +871,16 @@
+ 	for _, task := range deleteTasks {
+ 		deleteIds = append(deleteIds, task.ID)
+ 		deleteTasksPtr = append(deleteTasksPtr, task)
++		if task.ParentID != "" && selected[task.ParentID] && !groupSeen[task.ParentID] {
++			groupSeen[task.ParentID] = true
++			groupIDs = append(groupIDs, task.ParentID)
++		}
++	}
++	for id := range selected {
++		if _, ok := d.groups[id]; ok && !groupSeen[id] {
++			groupSeen[id] = true
++			groupIDs = append(groupIDs, id)
++		}
+ 	}
+ 	func() {
+ 		d.lock.Lock()
+@@ -719,12 +909,14 @@
+ 		}
+ 	}
+ 
++	d.cleanupTaskGroups(groupIDs, force)
+ 	d.notifyRunning()
+ 	return
+ }
+ 
+ func (d *Downloader) deleteAll(force bool) (err error) {
+ 	var deleteTasksTemp []*Task
++	var groupIDs []string
+ 	func() {
+ 		d.lock.Lock()
+ 		defer d.lock.Unlock()
+@@ -734,6 +926,9 @@
+ 		}
+ 		d.tasks = make([]*Task, 0)
+ 		d.waitTasks = make([]*Task, 0)
++		for id := range d.groups {
++			groupIDs = append(groupIDs, id)
++		}
+ 	}()
+ 
+ 	for _, task := range deleteTasksTemp {
+@@ -741,6 +936,7 @@
+ 			return
+ 		}
+ 	}
++	d.cleanupTaskGroups(groupIDs, force)
+ 	return
+ }
+ 
+@@ -749,7 +945,15 @@
+ 	if task == nil {
+ 		return sr, ErrTaskNotFound
+ 	}
++	if task.statsLock == nil {
++		initTask(task)
++	}
+ 	if task.fetcher == nil {
++		// A stopped task keeps its last durable snapshot, which is enough for
++		// the details panel and avoids rebuilding a whole fetcher.
++		if cached := d.loadTaskStats(task); cached != nil && cached.Snapshot != nil {
++			return cached, nil
++		}
+ 		err = func() error {
+ 			task.statusLock.Lock()
+ 			defer task.statusLock.Unlock()
+@@ -760,7 +964,10 @@
+ 			return
+ 		}
+ 	}
+-	sr = task.fetcher.Stats()
++	if err = d.captureTaskStats(task, true, false); err != nil {
++		return
++	}
++	sr = d.loadTaskStats(task)
+ 	return
+ }
+ 
+@@ -772,6 +979,9 @@
+ 		if err := d.storage.Delete(bucketSave, task.ID); err != nil {
+ 			return err
+ 		}
++		if err := d.storage.Delete(bucketTaskStats, task.ID); err != nil {
++			return err
++		}
+ 
+ 		if task.fetcher != nil {
+ 			if err := task.fetcher.Close(); err != nil {
+@@ -950,10 +1160,82 @@
+ }
+ 
+ func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
++	d.normalizeProtocolConfigs(v)
+ 	d.cfg.DownloaderStoreConfig = v
+ 	return d.storage.Put(bucketConfig, "config", v)
+ }
+ 
++// normalizeProtocolConfigs lets each protocol validate its own settings and
++// keeps the backend-owned "state" section (tracker sources, subscription
++// results, ...) when a client submits a config that omits it. A plain
++// PUT /api/v1/config is a full replacement, so without this every save from
++// the panel would drop the tracker subscriptions that the backend fetched.
++func (d *Downloader) normalizeProtocolConfigs(v *base.DownloaderStoreConfig) {
++	if v == nil || len(d.cfg.FetchManagers) == 0 {
++		return
++	}
++	if v.ProtocolConfig == nil {
++		v.ProtocolConfig = make(map[string]any)
++	}
++	for _, fm := range d.cfg.FetchManagers {
++		normalizer, ok := fm.(fetcher.ConfigNormalizer)
++		if !ok {
++			continue
++		}
++		name := fm.Name()
++		incoming, ok := v.ProtocolConfig[name]
++		if !ok {
++			continue
++		}
++		raw, err := json.Marshal(incoming)
++		if err != nil {
++			continue
++		}
++		raw = d.mergeProtocolState(name, raw)
++		normalized, err := normalizer.NormalizeConfig(raw)
++		if err != nil {
++			d.Logger.Warn().Err(err).Msgf("normalize protocol config failed, protocol: %s", name)
++			continue
++		}
++		v.ProtocolConfig[name] = normalized
++	}
++}
++
++// mergeProtocolState copies the previously stored state section into raw when
++// the incoming payload has none.
++func (d *Downloader) mergeProtocolState(name string, raw json.RawMessage) json.RawMessage {
++	if d.cfg.DownloaderStoreConfig == nil || d.cfg.DownloaderStoreConfig.ProtocolConfig == nil {
++		return raw
++	}
++	stored, ok := d.cfg.DownloaderStoreConfig.ProtocolConfig[name]
++	if !ok || stored == nil {
++		return raw
++	}
++	var incoming map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &incoming); err != nil {
++		return raw
++	}
++	if _, has := incoming["state"]; has {
++		return raw
++	}
++	storedRaw, err := json.Marshal(stored)
++	if err != nil {
++		return raw
++	}
++	var storedMap map[string]json.RawMessage
++	if err := json.Unmarshal(storedRaw, &storedMap); err != nil {
++		return raw
++	}
++	if state, has := storedMap["state"]; has {
++		incoming["state"] = state
++	}
++	merged, err := json.Marshal(incoming)
++	if err != nil {
++		return raw
++	}
++	return merged
++}
++
+ func (d *Downloader) getProtocolConfig(name string, v any) bool {
+ 	cfg, err := d.GetConfig()
+ 	if err != nil {
+@@ -1025,6 +1307,11 @@
  	task.Progress.Downloaded = totalSize
  	task.updateStatus(base.DownloadStatusDone)
  	d.storage.Put(bucketTask, task.ID, task.clone())
@@ -1138,7 +3198,7 @@
  	d.emit(EventKeyDone, task)
  	d.emit(EventKeyFinally, task, err)
  	d.notifyRunning()
-@@ -1082,6 +1116,14 @@
+@@ -1082,6 +1369,14 @@
  			autoExtractEnabled = cfg.Archive.AutoExtract
  		}
  
@@ -1153,7 +3213,7 @@
  		// Auto-extract archive files using the extraction queue
  		// This ensures only one extraction runs at a time to prevent resource exhaustion
  		if autoExtractEnabled && isArchiveFile(downloadFilePath) {
-@@ -1090,6 +1132,103 @@
+@@ -1090,6 +1385,103 @@
  	}
  }
  
@@ -1257,7 +3317,7 @@
  func (d *Downloader) doOnError(task *Task, err error) {
  	d.Logger.Warn().Err(err).Msgf("task download failed, task id: %s", task.ID)
  	task.updateStatus(base.DownloadStatusError)
-@@ -1197,6 +1336,13 @@
+@@ -1197,6 +1589,13 @@
  	// Replace placeholders in download path (e.g., %year%, %month%, %day%, %date%)
  	opts.Path = util.ReplacePathPlaceholders(opts.Path)
  
@@ -1271,7 +3331,7 @@
  	// if enable white download directory, check if the download directory is in the white list
  	if len(d.cfg.WhiteDownloadDirs) > 0 {
  		inWhiteList := false
-@@ -1551,7 +1697,8 @@
+@@ -1551,7 +1950,8 @@
  	d.storage.Put(bucketTask, task.ID, task.clone())
  
  	// Extract the archive
@@ -1281,7 +3341,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1573,7 +1720,8 @@
+@@ -1573,7 +1973,8 @@
  	d.Logger.Info().Msgf("starting multi-part archive extraction, first part: %s, task id: %s", firstPartPath, task.ID)
  
  	// Extract the multi-part archive
@@ -1291,7 +3351,7 @@
  		task.Progress.ExtractProgress = progress
  		d.emit(EventKeyProgress, task)
  	})
-@@ -1706,6 +1854,9 @@
+@@ -1706,6 +2107,9 @@
  	return files
  }
  
@@ -1301,7 +3361,7 @@
  // handleExtractionResult handles the result of an extraction operation
  func (d *Downloader) handleExtractionResult(task *Task, extractErr error, archiveFiles []string, deleteAfterExtract bool) {
  	if extractErr != nil {
-@@ -1720,16 +1871,23 @@
+@@ -1720,16 +2124,23 @@
  		d.emit(EventKeyProgress, task)
  		d.storage.Put(bucketTask, task.ID, task.clone())
  
@@ -1332,6 +3392,14 @@
 +			}()
  		}
  	}
+ }
+@@ -1768,6 +2179,7 @@
+ 
+ 	task.statusLock = &sync.Mutex{}
+ 	task.lock = &sync.Mutex{}
++	task.statsLock = &sync.Mutex{}
+ 	task.speedArr = make([]int64, 0)
+ 	task.uploadSpeedArr = make([]int64, 0)
  }
 --- a/pkg/download/downloader_test.go
 +++ b/pkg/download/downloader_test.go
@@ -1386,7 +3454,7 @@
 +		time.Sleep(50 * time.Millisecond)
 +	}
 +}
---- /dev/null
+--- a/pkg/download/extract_password.go
 +++ b/pkg/download/extract_password.go
 @@ -0,0 +1,315 @@
 +package download
@@ -1704,6 +3772,137 @@
 +	}
 +	return false, nil
 +}
+--- a/pkg/download/mirror.go
++++ b/pkg/download/mirror.go
+@@ -0,0 +1,128 @@
++package download
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	gohttp "net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/GopeedLab/gopeed/internal/githubmirror"
++	"github.com/GopeedLab/gopeed/pkg/base"
++)
++
++var ErrMirrorProviderNotFound = errors.New("mirror provider not found")
++var ErrInvalidMirrorURL = errors.New("invalid mirror resource URL")
++
++type mirrorCandidateProvider func(config *base.DownloaderStoreConfig, raw string) ([]string, error)
++
++var mirrorCandidateProviders = map[string]mirrorCandidateProvider{
++	"github": func(config *base.DownloaderStoreConfig, raw string) ([]string, error) {
++		return githubResourceCandidates(config.GithubMirror, raw)
++	},
++}
++
++// GetMirrorCandidates returns every URL a provider can serve the resource from,
++// official first. It never fetches anything.
++func (d *Downloader) GetMirrorCandidates(provider, raw string) ([]string, error) {
++	generate, ok := mirrorCandidateProviders[provider]
++	if !ok {
++		return nil, ErrMirrorProviderNotFound
++	}
++	cfg, err := d.GetConfig()
++	if err != nil {
++		return nil, err
++	}
++	return generate(cfg, raw)
++}
++
++// githubResourceCandidates only accepts canonical GitHub HTTPS resources.
++func githubResourceCandidates(config *base.GithubMirrorConfig, raw string) ([]string, error) {
++	u, err := url.Parse(raw)
++	if err != nil || u == nil {
++		return nil, ErrInvalidMirrorURL
++	}
++	if u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Fragment != "" || strings.Contains(raw, "#") {
++		return nil, ErrInvalidMirrorURL
++	}
++	if u.Host != "github.com" && u.Host != "raw.githubusercontent.com" {
++		return nil, ErrInvalidMirrorURL
++	}
++	return githubmirror.Candidates(config, raw, githubmirror.Resource), nil
++}
++
++// fetchPublicResource downloads a URL that must resolve to a public address.
++// It is used by protocol jobs so a subscription can not probe the LAN.
++func (d *Downloader) fetchPublicResource(ctx context.Context, raw string, limit int64, validate func([]byte) error) ([]byte, error) {
++	cfg, err := d.GetConfig()
++	if err != nil {
++		return nil, err
++	}
++	client := &gohttp.Client{
++		Timeout: 30 * time.Second,
++		Transport: &gohttp.Transport{
++			Proxy:                 cfg.Proxy.ToHandler(),
++			TLSHandshakeTimeout:   10 * time.Second,
++			ResponseHeaderTimeout: 20 * time.Second,
++			DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
++				host, port, splitErr := net.SplitHostPort(address)
++				if splitErr != nil {
++					return nil, splitErr
++				}
++				ips, resolveErr := net.DefaultResolver.LookupIPAddr(dialCtx, host)
++				if resolveErr != nil {
++					return nil, resolveErr
++				}
++				for _, ip := range ips {
++					if !isPublicIP(ip.IP) {
++						return nil, fmt.Errorf("private or local resource target is not allowed")
++					}
++				}
++				dialer := &net.Dialer{Timeout: 10 * time.Second}
++				return dialer.DialContext(dialCtx, network, net.JoinHostPort(host, port))
++			},
++		},
++	}
++	req, err := gohttp.NewRequestWithContext(ctx, gohttp.MethodGet, raw, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("User-Agent", "gopeed")
++	resp, err := client.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != gohttp.StatusOK {
++		return nil, fmt.Errorf("unexpected resource status: %d", resp.StatusCode)
++	}
++	reader := io.Reader(resp.Body)
++	if limit > 0 {
++		reader = io.LimitReader(resp.Body, limit+1)
++	}
++	body, err := io.ReadAll(reader)
++	if err != nil {
++		return nil, err
++	}
++	if limit > 0 && int64(len(body)) > limit {
++		return nil, fmt.Errorf("resource exceeds the %d byte limit", limit)
++	}
++	if validate != nil {
++		if err := validate(body); err != nil {
++			return nil, err
++		}
++	}
++	return body, nil
++}
++
++func isPublicIP(ip net.IP) bool {
++	if ip == nil {
++		return false
++	}
++	return !(ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
++		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())
++}
 --- a/pkg/download/model.go
 +++ b/pkg/download/model.go
 @@ -8,7 +8,6 @@
@@ -1714,7 +3913,93 @@
  	"github.com/GopeedLab/gopeed/internal/protocol/http"
  	"github.com/GopeedLab/gopeed/pkg/base"
  	"github.com/GopeedLab/gopeed/pkg/util"
-@@ -167,7 +166,6 @@
+@@ -18,6 +17,48 @@
+ type ResolveResult struct {
+ 	ID  string         `json:"id"`
+ 	Res *base.Resource `json:"res"`
++	// SuggestedDownloadDir is a hint for clients that let the backend decide
++	// where a resource belongs (for example a category directory).
++	SuggestedDownloadDir string `json:"suggestedDownloadDir,omitempty"`
++}
++
++// TaskGroup is a logical bundle of tasks created by one batch request. Tasks
++// carry the group id in Task.ParentID.
++type TaskGroup struct {
++	ID        string    `json:"id"`
++	Name      string    `json:"name"`
++	Path      string    `json:"path"`
++	CreatedAt time.Time `json:"createdAt"`
++}
++
++// CreateTaskBatchResult is the batch creation response. ParentID is set when
++// the request asked for a task group.
++type CreateTaskBatchResult struct {
++	TaskIDs  []string `json:"taskIds"`
++	ParentID string   `json:"parentId,omitempty"`
++}
++
++// TaskRuntimeStatus is the small, high-frequency polling payload of one task.
++// It deliberately leaves out the full task meta so a panel can refresh every
++// second without re-reading the whole task list.
++type TaskRuntimeStatus struct {
++	Status          base.Status         `json:"status"`
++	Used            int64               `json:"used"`
++	Speed           int64               `json:"speed"`
++	Downloaded      int64               `json:"downloaded"`
++	Total           int64               `json:"total"`
++	UploadSpeed     int64               `json:"uploadSpeed"`
++	Uploaded        int64               `json:"uploaded"`
++	ExtractStatus   ExtractStatus       `json:"extractStatus,omitempty"`
++	ExtractProgress int                 `json:"extractProgress,omitempty"`
++	Files           []FileRuntimeStatus `json:"files"`
++}
++
++// FileRuntimeStatus is the per-file progress row of TaskRuntimeStatus.
++type FileRuntimeStatus struct {
++	Index      int   `json:"index"`
++	Size       int64 `json:"size"`
++	Downloaded int64 `json:"downloaded"`
+ }
+ 
+ type Task struct {
+@@ -30,6 +71,11 @@
+ 	IsCreated bool                 `json:"isCreated"`
+ 	CreatedAt time.Time            `json:"createdAt"`
+ 	UpdatedAt time.Time            `json:"updatedAt"`
++	// DoneAt keeps the moment the task reached the done state so clients can
++	// show how long ago a download finished.
++	DoneAt *time.Time `json:"doneAt,omitempty"`
++	// ParentID links the task to its TaskGroup, empty for standalone tasks.
++	ParentID string `json:"parentId,omitempty"`
+ 
+ 	fetcherManager fetcher.FetcherManager
+ 	fetcher        fetcher.Fetcher
+@@ -38,6 +84,13 @@
+ 	lock           *sync.Mutex
+ 	speedArr       []int64
+ 	uploadSpeedArr []int64
++
++	// stats caches the last fetched protocol statistics. Runtime telemetry is
++	// dropped as soon as the task stops; Snapshot is kept and persisted.
++	stats         *fetcher.Stats
++	statsLock     *sync.Mutex
++	statsLoaded   bool
++	statsSnapshot []byte
+ }
+ 
+ func NewTask() *Task {
+@@ -98,6 +151,10 @@
+ func (t *Task) updateStatus(status base.Status) {
+ 	t.UpdatedAt = time.Now()
+ 	t.Status = status
++	if status == base.DownloadStatusDone {
++		doneAt := time.Now()
++		t.DoneAt = &doneAt
++	}
+ }
+ 
+ func (t *Task) clone() *Task {
+@@ -167,7 +224,6 @@
  		cfg.FetchManagers = []fetcher.FetcherManager{
  			new(http.FetcherManager),
  			new(bt.FetcherManager),
@@ -1722,7 +4007,330 @@
  		}
  	}
  	if cfg.RefreshInterval == 0 {
---- /dev/null
+--- a/pkg/download/protocol_jobs.go
++++ b/pkg/download/protocol_jobs.go
+@@ -0,0 +1,320 @@
++package download
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"regexp"
++	"sort"
++	"sync"
++	"time"
++
++	"github.com/GopeedLab/gopeed/internal/fetcher"
++)
++
++var ErrProtocolJobNotFound = errors.New("protocol job not found")
++
++var jobNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
++
++// protocolJobState is the persisted execution state of one protocol job.
++type protocolJobState struct {
++	LastSuccess time.Time `json:"lastSuccess"`
++	Failures    int       `json:"failures"`
++}
++
++type protocolJob struct {
++	protocol string
++	job      fetcher.CronJob
++	state    protocolJobState
++}
++
++type protocolJobRun struct {
++	mu      sync.Mutex
++	running bool
++}
++
++// protocolJobScheduler runs the periodic protocol jobs, one lane per job so a
++// slow tracker refresh can not block the others.
++type protocolJobScheduler struct {
++	mu    sync.Mutex
++	jobs  map[string]*protocolJob
++	runs  map[string]*protocolJobRun
++	ctx   context.Context
++	stop  context.CancelFunc
++	mngr  *Downloader
++	ready bool
++}
++
++func (d *Downloader) startProtocolJobs() {
++	scheduler := &protocolJobScheduler{
++		jobs: make(map[string]*protocolJob),
++		runs: make(map[string]*protocolJobRun),
++		mngr: d,
++	}
++	d.protocolJobs = scheduler
++	scheduler.setup()
++	scheduler.start()
++}
++
++func (s *protocolJobScheduler) setup() {
++	d := s.mngr
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	for _, fm := range d.cfg.FetchManagers {
++		provider, ok := fm.(fetcher.CronProvider)
++		if !ok {
++			continue
++		}
++		protocol := fm.Name()
++		host := fetcher.ProtocolHost{
++			Read: func(dst any) error {
++				if !d.readProtocolConfig(protocol, dst) {
++					return fmt.Errorf("protocol config not found: %s", protocol)
++				}
++				return nil
++			},
++			UpdateState: func(change func(config, state json.RawMessage) (any, error)) error {
++				return d.updateProtocolState(protocol, change)
++			},
++			Fetch: d.fetchPublicResource,
++		}
++		for _, job := range provider.CronJobs(host) {
++			key := protocol + "/" + job.Name
++			if !jobNamePattern.MatchString(job.Name) || job.Every <= 0 || job.Timeout <= 0 || job.Run == nil {
++				d.Logger.Warn().Msgf("ignore invalid protocol job: %s", key)
++				continue
++			}
++			if _, exists := s.jobs[key]; exists {
++				d.Logger.Warn().Msgf("duplicate protocol job: %s", key)
++				continue
++			}
++			entry := &protocolJob{protocol: protocol, job: job}
++			var stored protocolJobState
++			if exist, err := d.storage.Get(bucketProtocolJobs, key, &stored); err == nil && exist {
++				entry.state = stored
++			}
++			s.jobs[key] = entry
++			s.runs[key] = &protocolJobRun{}
++		}
++	}
++	s.ready = true
++}
++
++func (s *protocolJobScheduler) start() {
++	s.ctx, s.stop = context.WithCancel(context.Background())
++	s.mu.Lock()
++	keys := make([]string, 0, len(s.jobs))
++	for key := range s.jobs {
++		keys = append(keys, key)
++	}
++	s.mu.Unlock()
++	sort.Strings(keys)
++
++	for _, key := range keys {
++		s.mu.Lock()
++		entry := s.jobs[key]
++		s.mu.Unlock()
++		if entry == nil {
++			continue
++		}
++		go s.loop(key)
++	}
++}
++
++func (s *protocolJobScheduler) loop(key string) {
++	s.mu.Lock()
++	entry := s.jobs[key]
++	s.mu.Unlock()
++	if entry == nil {
++		return
++	}
++	timer := time.NewTimer(entry.job.Every)
++	defer timer.Stop()
++	for {
++		select {
++		case <-s.ctx.Done():
++			return
++		case <-timer.C:
++		}
++		err := s.trigger(key, fetcher.TriggerScheduled)
++		delay := entry.job.Every
++		if err != nil && !errors.Is(err, fetcher.ErrJobSkipped) {
++			s.mu.Lock()
++			failures := entry.state.Failures
++			s.mu.Unlock()
++			// Exponential backoff capped at 64 minutes so a broken source does
++			// not hammer the network forever.
++			backoff := time.Minute * time.Duration(1<<min(max(failures-1, 0), 6))
++			if backoff > 0 && backoff < delay {
++				delay = backoff
++			}
++		}
++		timer.Reset(delay)
++	}
++}
++
++func (s *protocolJobScheduler) trigger(key string, source fetcher.TriggerSource) error {
++	s.mu.Lock()
++	entry := s.jobs[key]
++	run := s.runs[key]
++	s.mu.Unlock()
++	if entry == nil || run == nil {
++		return ErrProtocolJobNotFound
++	}
++
++	run.mu.Lock()
++	if run.running {
++		run.mu.Unlock()
++		return fetcher.ErrJobSkipped
++	}
++	run.running = true
++	run.mu.Unlock()
++	defer func() {
++		run.mu.Lock()
++		run.running = false
++		run.mu.Unlock()
++	}()
++
++	ctx, cancel := context.WithTimeout(s.ctx, entry.job.Timeout)
++	defer cancel()
++	err := entry.job.Run(ctx, source)
++
++	s.mu.Lock()
++	if err == nil {
++		entry.state.LastSuccess = time.Now().UTC()
++		entry.state.Failures = 0
++	} else if !errors.Is(err, fetcher.ErrJobSkipped) && !errors.Is(err, fetcher.ErrConfigChanged) {
++		entry.state.Failures++
++	}
++	state := entry.state
++	s.mu.Unlock()
++
++	if saveErr := s.mngr.storage.Put(bucketProtocolJobs, key, &state); saveErr != nil {
++		s.mngr.Logger.Warn().Err(saveErr).Msgf("persist protocol job state failed: %s", key)
++	}
++	if err != nil && !errors.Is(err, fetcher.ErrJobSkipped) && !errors.Is(err, fetcher.ErrConfigChanged) {
++		s.mngr.Logger.Warn().Err(err).Msgf("protocol job failed: %s", key)
++	}
++	return err
++}
++
++// TriggerProtocolJob runs one protocol job immediately.
++func (d *Downloader) TriggerProtocolJob(ctx context.Context, protocol, name string) error {
++	s := d.protocolJobs
++	if s == nil {
++		return ErrProtocolJobNotFound
++	}
++	s.mu.Lock()
++	_, ok := s.jobs[protocol+"/"+name]
++	s.mu.Unlock()
++	if !ok {
++		return ErrProtocolJobNotFound
++	}
++	err := s.trigger(protocol+"/"+name, fetcher.TriggerManual)
++	if errors.Is(err, fetcher.ErrJobSkipped) {
++		return nil
++	}
++	return err
++}
++
++// ProtocolJobs describes every registered protocol job for the panel.
++type ProtocolJobInfo struct {
++	Protocol    string    `json:"protocol"`
++	Name        string    `json:"name"`
++	Every       int64     `json:"every"`
++	Timeout     int64     `json:"timeout"`
++	LastSuccess time.Time `json:"lastSuccess"`
++	Failures    int       `json:"failures"`
++}
++
++func (d *Downloader) GetProtocolJobs() []ProtocolJobInfo {
++	s := d.protocolJobs
++	if s == nil {
++		return []ProtocolJobInfo{}
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	result := make([]ProtocolJobInfo, 0, len(s.jobs))
++	keys := make([]string, 0, len(s.jobs))
++	for key := range s.jobs {
++		keys = append(keys, key)
++	}
++	sort.Strings(keys)
++	for _, key := range keys {
++		entry := s.jobs[key]
++		result = append(result, ProtocolJobInfo{
++			Protocol:    entry.protocol,
++			Name:        entry.job.Name,
++			Every:       int64(entry.job.Every / time.Second),
++			Timeout:     int64(entry.job.Timeout / time.Second),
++			LastSuccess: entry.state.LastSuccess,
++			Failures:    entry.state.Failures,
++		})
++	}
++	return result
++}
++
++func (d *Downloader) closeProtocolJobs() {
++	s := d.protocolJobs
++	if s == nil || s.stop == nil {
++		return
++	}
++	s.stop()
++}
++
++// readProtocolConfig decodes the stored protocol config into dst.
++func (d *Downloader) readProtocolConfig(protocol string, dst any) bool {
++	return d.getProtocolConfig(protocol, dst)
++}
++
++// updateProtocolState applies a change to the protocol config/state pair and
++// persists only the state section, so a job can never overwrite user config.
++func (d *Downloader) updateProtocolState(protocol string, change func(config, state json.RawMessage) (any, error)) error {
++	d.lock.Lock()
++	defer d.lock.Unlock()
++
++	cfg := d.cfg.DownloaderStoreConfig
++	if cfg == nil || cfg.ProtocolConfig == nil {
++		return ErrUnSupportedProtocol
++	}
++	rawConfig, ok := cfg.ProtocolConfig[protocol]
++	if !ok || rawConfig == nil {
++		return ErrUnSupportedProtocol
++	}
++
++	configJSON, err := json.Marshal(rawConfig)
++	if err != nil {
++		return err
++	}
++	var envelope struct {
++		State json.RawMessage `json:"state"`
++	}
++	if err := json.Unmarshal(configJSON, &envelope); err != nil {
++		return err
++	}
++	if len(envelope.State) == 0 {
++		envelope.State = json.RawMessage("{}")
++	}
++
++	newState, err := change(configJSON, envelope.State)
++	if err != nil {
++		return err
++	}
++	if newState == nil {
++		return nil
++	}
++	stateJSON, err := json.Marshal(newState)
++	if err != nil {
++		return err
++	}
++
++	var target map[string]any
++	if err := json.Unmarshal(configJSON, &target); err != nil {
++		return err
++	}
++	target["state"] = json.RawMessage(stateJSON)
++	cfg.ProtocolConfig[protocol] = target
++	return d.storage.Put(bucketConfig, "config", cfg)
++}
+--- a/pkg/download/resume_on_start.go
 +++ b/pkg/download/resume_on_start.go
 @@ -0,0 +1,50 @@
 +package download
@@ -1775,7 +4383,107 @@
 +		d.Logger.Info().Msgf("resume on start: 已恢复 %d 个未完成任务", resumed)
 +	}()
 +}
---- /dev/null
+--- a/pkg/download/runtime_status.go
++++ b/pkg/download/runtime_status.go
+@@ -0,0 +1,97 @@
++package download
++
++// RuntimeStatus reports the small, frequently changing slice of one task so a
++// panel can poll it once per second instead of re-reading every task.
++//
++// It must never block: a task that is still resolving a magnet link holds
++// task.lock for as long as resolve takes (tens of seconds), and a polling
++// endpoint that waits there would stall the whole panel. The cheap counters
++// live behind statusLock, which is only ever held for a few instructions; the
++// per-file progress needs task.lock, so it is read opportunistically and
++// skipped when the task is busy.
++func (d *Downloader) RuntimeStatus(id string) (*TaskRuntimeStatus, error) {
++	task := d.GetTask(id)
++	if task == nil {
++		return nil, ErrTaskNotFound
++	}
++
++	result := &TaskRuntimeStatus{Files: make([]FileRuntimeStatus, 0)}
++
++	task.statusLock.Lock()
++	result.Status = task.Status
++	if task.Progress != nil {
++		result.Used = task.Progress.Used
++		result.Speed = task.Progress.Speed
++		result.Downloaded = task.Progress.Downloaded
++		result.UploadSpeed = task.Progress.UploadSpeed
++		result.Uploaded = task.Progress.Uploaded
++		result.ExtractStatus = task.Progress.ExtractStatus
++		result.ExtractProgress = task.Progress.ExtractProgress
++	}
++	resolved := task.Meta != nil && task.Meta.Res != nil
++	total := int64(0)
++	var httpSize int64
++	if resolved {
++		total = task.Meta.Res.Size
++	} else if task.Meta != nil && task.Meta.Opts != nil && task.Protocol == "http" {
++		// The task is not resolved yet. HTTP size may still be known from the
++		// caller-supplied option, which lets the panel show a real percentage.
++		httpSize = max(0, task.Meta.Opts.Size)
++	}
++	task.statusLock.Unlock()
++
++	if !resolved {
++		result.Total = httpSize
++		return result, nil
++	}
++	result.Total = total
++
++	if !task.lock.TryLock() {
++		// Busy (typically resolving). Report the counters we already have
++		// rather than making the caller wait.
++		return result, nil
++	}
++	defer task.lock.Unlock()
++
++	if task.fetcher == nil {
++		return result, nil
++	}
++	fileProgress := safeProgress(task)
++	if fileProgress == nil {
++		return result, nil
++	}
++	var selectedFiles []int
++	if task.Meta.Opts != nil {
++		selectedFiles = task.Meta.Opts.SelectFiles
++	}
++	resourceFiles := task.Meta.Res.Files
++	for progressIndex, downloaded := range fileProgress {
++		resourceIndex := progressIndex
++		if progressIndex < len(selectedFiles) {
++			resourceIndex = selectedFiles[progressIndex]
++		}
++		if resourceIndex < 0 || resourceIndex >= len(resourceFiles) {
++			continue
++		}
++		result.Files = append(result.Files, FileRuntimeStatus{
++			Index:      resourceIndex,
++			Size:       resourceFiles[resourceIndex].Size,
++			Downloaded: downloaded,
++		})
++	}
++	return result, nil
++}
++
++// safeProgress calls fetcher.Progress() without letting a protocol panic take
++// down the API server. BT progress walks the torrent's files and anacrolix can
++// panic while the torrent is being dropped (see
++// https://github.com/anacrolix/torrent/issues/972); the read-only status
++// endpoint should degrade instead of crashing.
++func safeProgress(task *Task) (progress []int64) {
++	defer func() {
++		if recover() != nil {
++			progress = nil
++		}
++	}()
++	return task.fetcher.Progress()
++}
+--- a/pkg/download/seed_autoremove.go
 +++ b/pkg/download/seed_autoremove.go
 @@ -0,0 +1,135 @@
 +package download
@@ -1913,7 +4621,7 @@
 +	}
 +	return float64(task.Progress.Uploaded) / float64(task.Progress.Downloaded)
 +}
---- /dev/null
+--- a/pkg/download/seed_autoremove_test.go
 +++ b/pkg/download/seed_autoremove_test.go
 @@ -0,0 +1,71 @@
 +package download
@@ -1987,8 +4695,264 @@
 +		t.Fatal("ResumeOnStart should default to true")
 +	}
 +}
+--- a/pkg/download/task_group.go
++++ b/pkg/download/task_group.go
+@@ -0,0 +1,114 @@
++package download
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"time"
++)
++
++// maxTaskGroupDirSuffix bounds the directory suffix search when a group name
++// already exists on disk.
++const maxTaskGroupDirSuffix = 1000
++
++var ErrTaskGroupNotFound = errors.New("task group not found")
++
++// createTaskGroup allocates the on-disk directory and the group record of one
++// batch request. name may be empty, in which case the batch timestamp is used.
++func (d *Downloader) createTaskGroup(name, parentPath string) (*TaskGroup, error) {
++	if parentPath == "" {
++		parentPath = d.cfg.DownloadDir
++	}
++	baseName := name
++	if baseName == "" {
++		baseName = time.Now().Format("20060102-150405")
++	}
++	dir := filepath.Join(parentPath, baseName)
++	for suffix := 1; ; suffix++ {
++		if _, err := os.Stat(dir); os.IsNotExist(err) {
++			break
++		}
++		if suffix > maxTaskGroupDirSuffix {
++			return nil, fmt.Errorf("unable to allocate a task group directory for %s", baseName)
++		}
++		dir = filepath.Join(parentPath, fmt.Sprintf("%s (%d)", baseName, suffix))
++	}
++
++	group := &TaskGroup{
++		ID:        NewTask().ID,
++		Name:      filepath.Base(dir),
++		Path:      dir,
++		CreatedAt: time.Now(),
++	}
++	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
++		return nil, err
++	}
++
++	d.lock.Lock()
++	defer d.lock.Unlock()
++	if d.groups == nil {
++		d.groups = make(map[string]*TaskGroup)
++	}
++	d.groups[group.ID] = group
++	if err := d.storage.Put(bucketTaskGroup, group.ID, group); err != nil {
++		delete(d.groups, group.ID)
++		return nil, err
++	}
++	return group, nil
++}
++
++// cleanupTaskGroups drops groups that no longer own any task. forceGroups
++// removes the group directory as well.
++func (d *Downloader) cleanupTaskGroups(groupIDs []string, forceGroups bool) {
++	if len(groupIDs) == 0 {
++		return
++	}
++	remaining := make(map[string]bool)
++	d.lock.Lock()
++	for _, task := range d.tasks {
++		if task.ParentID != "" {
++			remaining[task.ParentID] = true
++		}
++	}
++	d.lock.Unlock()
++
++	for _, id := range groupIDs {
++		if remaining[id] {
++			continue
++		}
++		group := d.GetTaskGroup(id)
++		if group == nil {
++			continue
++		}
++		d.lock.Lock()
++		delete(d.groups, id)
++		d.lock.Unlock()
++		if err := d.storage.Delete(bucketTaskGroup, id); err != nil {
++			d.Logger.Warn().Err(err).Msgf("delete task group failed, group id: %s", id)
++		}
++		if forceGroups && group.Path != "" {
++			if err := os.RemoveAll(group.Path); err != nil {
++				d.Logger.Warn().Err(err).Msgf("remove task group directory failed, group id: %s", id)
++			}
++		}
++	}
++}
++
++// GetTaskGroup returns one group by id.
++func (d *Downloader) GetTaskGroup(id string) *TaskGroup {
++	d.lock.Lock()
++	defer d.lock.Unlock()
++	return d.groups[id]
++}
++
++// GetTaskGroups returns every group ordered by creation time.
++func (d *Downloader) GetTaskGroups() []*TaskGroup {
++	d.lock.Lock()
++	defer d.lock.Unlock()
++	groups := make([]*TaskGroup, 0, len(d.groups))
++	for _, group := range d.groups {
++		groups = append(groups, group)
++	}
++	return groups
++}
+--- a/pkg/download/task_stats.go
++++ b/pkg/download/task_stats.go
+@@ -0,0 +1,94 @@
++package download
++
++import (
++	"bytes"
++	"encoding/json"
++
++	"github.com/GopeedLab/gopeed/internal/fetcher"
++)
++
++// storedTaskStats keeps only the durable protocol snapshot. Runtime telemetry
++// stays in memory because it is meaningless once the fetcher stops.
++type storedTaskStats struct {
++	Snapshot json.RawMessage `json:"snapshot"`
++}
++
++// captureTaskStats samples the fetcher statistics. With live set, runtime data
++// is also refreshed; without it only the persisted snapshot is touched. force
++// writes to storage even when the snapshot did not change.
++func (d *Downloader) captureTaskStats(task *Task, live, force bool) error {
++	if task == nil || task.fetcher == nil || task.statsLock == nil {
++		return nil
++	}
++	stats := task.fetcher.Stats()
++	if stats == nil {
++		return nil
++	}
++	if !live {
++		stats = &fetcher.Stats{Snapshot: stats.Snapshot}
++	}
++
++	var snapshot json.RawMessage
++	hasSnapshotUpdate := false
++	if stats.Snapshot != nil {
++		encoded, err := json.Marshal(stats.Snapshot)
++		if err != nil {
++			return err
++		}
++		if !bytes.Equal(encoded, []byte("null")) {
++			snapshot = encoded
++			hasSnapshotUpdate = true
++		}
++	}
++
++	task.statsLock.Lock()
++	if !task.statsLoaded {
++		d.loadStoredTaskStatsLocked(task)
++	}
++	if !hasSnapshotUpdate {
++		// The protocol could not determine completion right now (restoring
++		// storage, verifying pieces). Keep the last trusted snapshot and only
++		// refresh runtime telemetry.
++		var previous json.RawMessage
++		if task.stats != nil {
++			previous, _ = task.stats.Snapshot.(json.RawMessage)
++		}
++		task.stats = &fetcher.Stats{Snapshot: previous, Runtime: stats.Runtime}
++		task.statsLock.Unlock()
++		return nil
++	}
++	task.stats = &fetcher.Stats{Snapshot: snapshot, Runtime: stats.Runtime}
++	if !force && bytes.Equal(snapshot, task.statsSnapshot) {
++		task.statsLock.Unlock()
++		return nil
++	}
++	task.statsSnapshot = append(task.statsSnapshot[:0], snapshot...)
++	task.statsLock.Unlock()
++
++	return d.storage.Put(bucketTaskStats, task.ID, &storedTaskStats{Snapshot: snapshot})
++}
++
++// loadTaskStats returns the cached statistics of one task, loading the durable
++// snapshot from storage the first time it is requested.
++func (d *Downloader) loadTaskStats(task *Task) *fetcher.Stats {
++	if task == nil || task.statsLock == nil {
++		return nil
++	}
++	task.statsLock.Lock()
++	defer task.statsLock.Unlock()
++	if !task.statsLoaded {
++		d.loadStoredTaskStatsLocked(task)
++	}
++	return task.stats
++}
++
++func (d *Downloader) loadStoredTaskStatsLocked(task *Task) {
++	task.statsLoaded = true
++	var stored storedTaskStats
++	exist, err := d.storage.Get(bucketTaskStats, task.ID, &stored)
++	if err != nil || !exist || len(stored.Snapshot) == 0 {
++		return
++	}
++	task.stats = &fetcher.Stats{Snapshot: append(json.RawMessage(nil), stored.Snapshot...)}
++	task.statsSnapshot = append([]byte(nil), stored.Snapshot...)
++}
+--- a/pkg/protocol/bt/model.go
++++ b/pkg/protocol/bt/model.go
+@@ -1,19 +1,33 @@
+ package bt
+ 
++import "github.com/GopeedLab/gopeed/pkg/base"
++
+ type ReqExtra struct {
+ 	Trackers []string `json:"trackers"`
+ }
+ 
+-// Stats for torrent
+-type Stats struct {
+-	// health indicators of torrents, from large to small, ConnectedSeeders are also the key to the health of seed resources
+-	TotalPeers       int `json:"totalPeers"`
+-	ActivePeers      int `json:"activePeers"`
+-	ConnectedSeeders int `json:"connectedSeeders"`
++// StatsSnapshot is the durable part of a torrent's statistics. It stays valid
++// after the task stops and is persisted by the downloader.
++type StatsSnapshot struct {
+ 	// Total seed bytes
+ 	SeedBytes int64 `json:"seedBytes"`
+ 	// Seed ratio
+ 	SeedRatio float64 `json:"seedRatio"`
+ 	// Total seed time
+ 	SeedTime int64 `json:"seedTime"`
++	// PieceMap is the verified completion bitmap. It is nil while the torrent
++	// metadata or the storage verification state is still unknown.
++	PieceMap *base.PieceMap `json:"pieceMap,omitempty"`
++}
++
++// StatsRuntime is the transient telemetry of a torrent. It is only meaningful
++// while the fetcher is active and is never persisted.
++type StatsRuntime struct {
++	// health indicators of torrents, from large to small, ConnectedSeeders are also the key to the health of seed resources
++	TotalPeers        int `json:"totalPeers"`
++	ActivePeers       int `json:"activePeers"`
++	ConnectedSeeders  int `json:"connectedSeeders"`
++	ConnectedLeechers int `json:"connectedLeechers"`
++	// Peers lists the currently connected peers.
++	Peers []*base.PeerStats `json:"peers"`
+ }
 --- a/pkg/protocol/ed2k/model.go
-+++ /dev/null
++++ b/pkg/protocol/ed2k/model.go
 @@ -1,14 +0,0 @@
 -package ed2k
 -
@@ -2004,3 +4968,485 @@
 -	TotalReceived int64  `json:"totalReceived"`
 -	TotalWanted   int64  `json:"totalWanted"`
 -}
+--- a/pkg/protocol/http/model.go
++++ b/pkg/protocol/http/model.go
+@@ -1,11 +1,83 @@
+ package http
+ 
++import (
++	"encoding/hex"
++	"fmt"
++	"strings"
++)
++
+ type ReqExtra struct {
+ 	Method string            `json:"method"`
+ 	Header map[string]string `json:"header"`
+ 	Body   string            `json:"body"`
+ }
+ 
++// ChecksumOption specifies an expected checksum to verify against
++// the completed download. Only supported for HTTP downloads.
++type ChecksumOption struct {
++	Algorithm string `json:"algorithm"` // "md5" | "sha1" | "sha256"
++	Expected  string `json:"expected"`  // hex-encoded expected hash
++}
++
++// IsEmpty returns true when chk is nil, or when both Algorithm and Expected
++// are blank after trimming whitespace.
++func (chk *ChecksumOption) IsEmpty() bool {
++	if chk == nil {
++		return true
++	}
++	return strings.TrimSpace(chk.Algorithm) == "" && strings.TrimSpace(chk.Expected) == ""
++}
++
++// NormalizedAlgorithm returns the canonical lower-cased algorithm ("md5", "sha1", "sha256")
++// and true if recognized, or ("", false) if unsupported.
++func (chk *ChecksumOption) NormalizedAlgorithm() (string, bool) {
++	if chk == nil {
++		return "", false
++	}
++	switch strings.ToLower(strings.TrimSpace(chk.Algorithm)) {
++	case "md5":
++		return "md5", true
++	case "sha1", "sha-1":
++		return "sha1", true
++	case "sha256", "sha-256":
++		return "sha256", true
++	default:
++		return "", false
++	}
++}
++
++// Validate checks whether the checksum option is valid.
++// Empty options return nil (no verification).
++func (chk *ChecksumOption) Validate() error {
++	if chk.IsEmpty() {
++		return nil
++	}
++	algo, ok := chk.NormalizedAlgorithm()
++	if !ok {
++		return fmt.Errorf("unsupported checksum algorithm: %s", chk.Algorithm)
++	}
++	expected := strings.TrimSpace(chk.Expected)
++	if expected == "" {
++		return fmt.Errorf("checksum expected hash is required when algorithm is set")
++	}
++	var expectedLen int
++	switch algo {
++	case "md5":
++		expectedLen = 32
++	case "sha1":
++		expectedLen = 40
++	case "sha256":
++		expectedLen = 64
++	}
++	if len(expected) != expectedLen {
++		return fmt.Errorf("invalid checksum hash length for %s: expected %d characters, got %d", algo, expectedLen, len(expected))
++	}
++	if _, err := hex.DecodeString(expected); err != nil {
++		return fmt.Errorf("invalid checksum hash for %s: expected valid hexadecimal string", algo)
++	}
++	return nil
++}
++
+ type OptsExtra struct {
+ 	Connections int `json:"connections"`
+ 	// AutoTorrent when task download complete, and it is a .torrent file, it will be auto create a new task for the torrent file
+@@ -21,6 +93,8 @@
+ 	ArchivePassword string `json:"archivePassword"`
+ 	// DeleteAfterExtract when true, deletes the archive file after successful extraction
+ 	DeleteAfterExtract bool `json:"deleteAfterExtract"`
++	// Checksum verifies the completed file against an expected hash after download
++	Checksum *ChecksumOption `json:"checksum,omitempty"`
+ }
+ 
+ // Stats for download
+@@ -30,6 +104,11 @@
+ 
+ type StatsConnection struct {
+ 	Downloaded int64 `json:"downloaded"`
++	// Total is the resource size divided by the current number of connections,
++	// rounded up to a whole byte. Every connection in one snapshot uses the same
++	// denominator so clients can compare their downloaded contributions. It is
++	// zero when the resource size is unknown.
++	Total      int64 `json:"total"`
+ 	Completed  bool  `json:"completed"`
+ 	Failed     bool  `json:"failed"`
+ 	RetryTimes int   `json:"retryTimes"`
+--- a/pkg/rest/api.go
++++ b/pkg/rest/api.go
+@@ -65,12 +65,119 @@
+ 			WriteJson(w, model.NewErrorResult("param invalid: reqs", model.CodeInvalidParam))
+ 			return
+ 		}
+-		taskIds, err := Downloader.CreateDirectBatch(&req)
++		result, err := Downloader.CreateDirectBatch(&req)
+ 		if err != nil {
+ 			WriteJson(w, model.NewErrorResult(err.Error()))
+ 			return
+ 		}
+-		WriteJson(w, model.NewOkResult(taskIds))
++		WriteJson(w, model.NewOkResult(result))
++	}
++}
++
++// ReleaseResolve drops a cached resolve result so its fetcher is released
++// immediately instead of waiting for the create call or a restart.
++func ReleaseResolve(w http.ResponseWriter, r *http.Request) {
++	vars := mux.Vars(r)
++	rid := vars["id"]
++	if rid == "" {
++		WriteJson(w, model.NewErrorResult("param invalid: id", model.CodeInvalidParam))
++		return
++	}
++	Downloader.ReleaseResolve(rid)
++	WriteJson(w, model.NewNilResult())
++}
++
++// GetTaskStatus returns the lightweight runtime status used for polling.
++func GetTaskStatus(w http.ResponseWriter, r *http.Request) {
++	vars := mux.Vars(r)
++	taskId := vars["id"]
++	if taskId == "" {
++		WriteJson(w, model.NewErrorResult("param invalid: id", model.CodeInvalidParam))
++		return
++	}
++	status, err := Downloader.RuntimeStatus(taskId)
++	if err != nil {
++		if err == download.ErrTaskNotFound {
++			WriteJson(w, model.NewErrorResult("task not found", model.CodeTaskNotFound))
++			return
++		}
++		WriteJson(w, model.NewErrorResult(err.Error()))
++		return
++	}
++	WriteJson(w, model.NewOkResult(status))
++}
++
++// TaskGroupView is one task group plus the tasks that belong to it.
++type TaskGroupView struct {
++	download.TaskGroup
++	TaskIDs []string `json:"taskIds"`
++}
++
++// GetTaskGroups returns every task group with the ids of its member tasks.
++func GetTaskGroups(w http.ResponseWriter, r *http.Request) {
++	groups := Downloader.GetTaskGroups()
++	members := make(map[string][]string)
++	for _, task := range Downloader.GetTasks() {
++		if task.ParentID != "" {
++			members[task.ParentID] = append(members[task.ParentID], task.ID)
++		}
++	}
++	views := make([]*TaskGroupView, 0, len(groups))
++	for _, group := range groups {
++		ids := members[group.ID]
++		if len(ids) == 0 {
++			continue
++		}
++		views = append(views, &TaskGroupView{TaskGroup: *group, TaskIDs: ids})
++	}
++	WriteJson(w, model.NewOkResult(views))
++}
++
++// TriggerProtocolJob runs one protocol background job on demand.
++func TriggerProtocolJob(w http.ResponseWriter, r *http.Request) {
++	vars := mux.Vars(r)
++	protocol := vars["protocol"]
++	name := vars["name"]
++	if protocol == "" || name == "" {
++		WriteJson(w, model.NewErrorResult("param invalid: protocol or name", model.CodeInvalidParam))
++		return
++	}
++	if err := Downloader.TriggerProtocolJob(r.Context(), protocol, name); err != nil {
++		if err == download.ErrProtocolJobNotFound {
++			WriteJson(w, model.NewErrorResult("protocol job not found", model.CodeInvalidParam))
++			return
++		}
++		WriteJson(w, model.NewErrorResult(err.Error()))
++		return
++	}
++	WriteJson(w, model.NewNilResult())
++}
++
++// GetProtocolJobs lists the registered protocol jobs and their state.
++func GetProtocolJobs(w http.ResponseWriter, r *http.Request) {
++	WriteJson(w, model.NewOkResult(Downloader.GetProtocolJobs()))
++}
++
++// MirrorCandidates returns the mirror URLs of one resource, official first.
++func MirrorCandidates(w http.ResponseWriter, r *http.Request) {
++	vars := mux.Vars(r)
++	provider := vars["provider"]
++	if provider == "" {
++		WriteJson(w, model.NewErrorResult("param invalid: provider", model.CodeInvalidParam))
++		return
++	}
++	var req model.MirrorCandidatesReq
++	if ReadJson(r, w, &req) {
++		urls, err := Downloader.GetMirrorCandidates(provider, req.URL)
++		if err != nil {
++			if err == download.ErrMirrorProviderNotFound || err == download.ErrInvalidMirrorURL {
++				WriteJson(w, model.NewErrorResult(err.Error(), model.CodeInvalidParam))
++				return
++			}
++			WriteJson(w, model.NewErrorResult(err.Error()))
++			return
++		}
++		WriteJson(w, model.NewOkResult(model.MirrorCandidatesResp{URLs: urls}))
+ 	}
+ }
+ 
+--- a/pkg/rest/gizp_middleware.go
++++ b/pkg/rest/gizp_middleware.go
+@@ -16,6 +16,15 @@
+ 	return g.Writer.Write(b)
+ }
+ 
++// WriteHeader drops Content-Length, since the gzip-compressed body length
++// differs from the original one. Keeping the original length makes the client
++// truncate the response or hang waiting for bytes that never arrive.
++func (g gzipResponseWriter) WriteHeader(code int) {
++	g.ResponseWriter.Header().Del("Content-Length")
++	g.ResponseWriter.Header().Set("Content-Encoding", "gzip")
++	g.ResponseWriter.WriteHeader(code)
++}
++
+ func gzipMiddleware(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+@@ -23,8 +32,15 @@
+ 			return
+ 		}
+ 
++		// HEAD 响应没有 body，加 Content-Encoding 会让客户端以为有压缩数据
++		if r.Method == http.MethodHead {
++			next.ServeHTTP(w, r)
++			return
++		}
++
+ 		w.Header().Set("Content-Encoding", "gzip")
+ 		w.Header().Add("Vary", "Accept-Encoding")
++		w.Header().Del("Content-Length")
+ 
+ 		gz := gzip.NewWriter(w)
+ 		defer gz.Close()
+--- a/pkg/rest/model/mirror.go
++++ b/pkg/rest/model/mirror.go
+@@ -0,0 +1,13 @@
++package model
++
++// mirror.go holds the request/response bodies of the mirror endpoints.
++
++// MirrorCandidatesReq is the body of POST /api/v1/mirrors/{provider}/candidates.
++type MirrorCandidatesReq struct {
++	URL string `json:"url"`
++}
++
++// MirrorCandidatesResp always keeps the official URL first.
++type MirrorCandidatesResp struct {
++	URLs []string `json:"urls"`
++}
+--- a/pkg/rest/server.go
++++ b/pkg/rest/server.go
+@@ -121,6 +121,7 @@
+ 	var r = mux.NewRouter()
+ 	r.Methods(http.MethodGet).Path("/api/v1/info").HandlerFunc(Info)
+ 	r.Methods(http.MethodPost).Path("/api/v1/resolve").HandlerFunc(Resolve)
++	r.Methods(http.MethodDelete).Path("/api/v1/resolve/{id}").HandlerFunc(ReleaseResolve)
+ 	r.Methods(http.MethodPost).Path("/api/v1/tasks").HandlerFunc(CreateTask)
+ 	r.Methods(http.MethodPost).Path("/api/v1/tasks/batch").HandlerFunc(CreateTaskBatch)
+ 	r.Methods(http.MethodPatch).Path("/api/v1/tasks/{id}").HandlerFunc(PatchTask)
+@@ -131,8 +132,13 @@
+ 	r.Methods(http.MethodDelete).Path("/api/v1/tasks/{id}").HandlerFunc(DeleteTask)
+ 	r.Methods(http.MethodDelete).Path("/api/v1/tasks").HandlerFunc(DeleteTasks)
+ 	r.Methods(http.MethodGet).Path("/api/v1/tasks/{id}").HandlerFunc(GetTask)
++	r.Methods(http.MethodGet).Path("/api/v1/tasks/{id}/status").HandlerFunc(GetTaskStatus)
+ 	r.Methods(http.MethodGet).Path("/api/v1/tasks").HandlerFunc(GetTasks)
++	r.Methods(http.MethodGet).Path("/api/v1/task-groups").HandlerFunc(GetTaskGroups)
+ 	r.Methods(http.MethodGet).Path("/api/v1/tasks/{id}/stats").HandlerFunc(GetStats)
++	r.Methods(http.MethodPost).Path("/api/v1/protocols/{protocol}/jobs/{name}/trigger").HandlerFunc(TriggerProtocolJob)
++	r.Methods(http.MethodGet).Path("/api/v1/protocols/jobs").HandlerFunc(GetProtocolJobs)
++	r.Methods(http.MethodPost).Path("/api/v1/mirrors/{provider}/candidates").HandlerFunc(MirrorCandidates)
+ 	r.Methods(http.MethodGet).Path("/api/v1/config").HandlerFunc(GetConfig)
+ 	r.Methods(http.MethodPut).Path("/api/v1/config").HandlerFunc(PutConfig)
+ 	r.Methods(http.MethodPost).Path("/api/v1/extensions").HandlerFunc(InstallExtension)
+@@ -148,6 +154,13 @@
+ 
+ 	enableApiToken := startCfg.ApiToken != ""
+ 	enableWebAuth := startCfg.WebEnable && startCfg.WebAuth != nil
++	// panelKey 是内嵌面板（mygopeed wasm）在 X-Panel-Key 头里携带的口令，
++	// 等于 base64(username + ":" + password)，与面板 doLogin() 的计算方式一致。
++	// 有了它，面板不用 Caddy 之类的反代也能直接登录同一个端口上的后端。
++	panelKey := ""
++	if enableWebAuth {
++		panelKey = base64.StdEncoding.EncodeToString([]byte(startCfg.WebAuth.Username + ":" + startCfg.WebAuth.Password))
++	}
+ 	if startCfg.WebEnable {
+ 		if enableWebAuth {
+ 			r.Methods(http.MethodPost).Path("/api/web/login").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -172,7 +185,7 @@
+ 		}
+ 		r.PathPrefix("/fs/tasks").Handler(http.FileServer(new(taskFileSystem)))
+ 		r.PathPrefix("/fs/extensions").Handler(http.FileServer(new(extensionFileSystem)))
+-		r.PathPrefix("/").Handler(gzipMiddleware(http.FileServer(newEmbedCacheFileSystem(http.FS(startCfg.WebFS)))))
++		r.PathPrefix("/").Handler(newWebStaticHandler(startCfg.WebFS))
+ 	}
+ 	if enableApiToken || enableWebAuth {
+ 		writeUnauthorized := func(w http.ResponseWriter, r *http.Request) {
+@@ -196,11 +209,20 @@
+ 				}
+ 
+ 				if enableWebAuth {
++					// 非 API 路径是内嵌面板的静态资源（index.html / app.wasm / wasm_exec.js），
++					// 浏览器加载它们时不会带任何凭据，必须无条件放行，否则首页直接 401。
+ 					if !strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api/web/login" {
+ 						h.ServeHTTP(w, r)
+ 						return
+ 					}
+ 
++					// 内嵌面板用 X-Panel-Key 携带 base64(user:pass)，直接在这里校验，
++					// 不再依赖外层反代。校验通过后交给下游处理，无需 Bearer token。
++					if panelKey != "" && r.Header.Get("X-Panel-Key") == panelKey {
++						h.ServeHTTP(w, r)
++						return
++					}
++
+ 					token := r.Header.Get("Authorization")
+ 					if token == "" {
+ 						writeUnauthorized(w, r)
+@@ -252,7 +274,7 @@
+ 	})
+ 
+ 	srv = &http.Server{Handler: handlers.CORS(
+-		handlers.AllowedHeaders([]string{"Content-Type", "Authorization", "X-Api-Token", "X-Target-Uri"}),
++		handlers.AllowedHeaders([]string{"Content-Type", "Authorization", "X-Api-Token", "X-Panel-Key", "X-Target-Uri"}),
+ 		handlers.AllowedMethods([]string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}),
+ 		handlers.AllowedOrigins([]string{"*"}),
+ 		handlers.AllowCredentials(),
+--- a/pkg/rest/web.go
++++ b/pkg/rest/web.go
+@@ -0,0 +1,121 @@
++package rest
++
++import (
++	"bytes"
++	"io"
++	"io/fs"
++	"mime"
++	"net/http"
++	"os"
++	"path"
++	"strings"
++	"time"
++)
++
++// webStaticHandler serves the embedded panel (mygopeed wasm UI) on the same
++// port and the same router as the REST API, so the whole product needs only
++// one listening port — no Caddy/nginx sidecar is required any more.
++//
++// Behavior:
++//   - client accepts gzip and a sibling "*.gz" asset exists -> send the
++//     pre-compressed bytes as-is (app.wasm is 20MB raw vs 5MB gzipped, and
++//     re-compressing it on every request would burn CPU on small NAS boxes);
++//   - otherwise fall back to the regular file server wrapped in
++//     gzipMiddleware, which compresses on the fly.
++type webStaticHandler struct {
++	fileServer http.Handler
++	fsys       fs.FS
++	lastMod    time.Time
++}
++
++func newWebStaticHandler(fsys fs.FS) http.Handler {
++	h := &webStaticHandler{
++		fsys:    fsys,
++		lastMod: time.Now(),
++	}
++
++	// The embedded assets never change after build, so pin Last-Modified to
++	// the executable mtime: a rebuilt image always invalidates client caches.
++	if exe, err := os.Executable(); err == nil {
++		if fi, err := os.Stat(exe); err == nil {
++			h.lastMod = fi.ModTime()
++		}
++	}
++
++	h.fileServer = gzipMiddleware(http.FileServer(newEmbedCacheFileSystem(http.FS(fsys))))
++	return h
++}
++
++func (h *webStaticHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodGet && r.Method != http.MethodHead {
++		h.fileServer.ServeHTTP(w, r)
++		return
++	}
++
++	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
++		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
++		if name == "" {
++			name = "index.html"
++		}
++		if data, ok := h.readPrecompressed(name); ok {
++			w.Header().Set("Content-Encoding", "gzip")
++			w.Header().Add("Vary", "Accept-Encoding")
++			w.Header().Set("Content-Type", contentTypeByPath(name))
++			// The panel busts its own cache with "?v=" on app.wasm, so keep
++			// revalidation cheap instead of caching blindly.
++			w.Header().Set("Cache-Control", "no-cache")
++			http.ServeContent(w, r, name, h.lastMod, bytes.NewReader(data))
++			return
++		}
++	}
++
++	h.fileServer.ServeHTTP(w, r)
++}
++
++// readPrecompressed returns the bytes of "<name>.gz" when that asset exists.
++func (h *webStaticHandler) readPrecompressed(name string) ([]byte, bool) {
++	if strings.HasSuffix(name, ".gz") {
++		return nil, false
++	}
++
++	f, err := h.fsys.Open(name + ".gz")
++	if err != nil {
++		return nil, false
++	}
++	defer f.Close()
++
++	data, err := io.ReadAll(f)
++	if err != nil || len(data) == 0 {
++		return nil, false
++	}
++	return data, true
++}
++
++// contentTypeByPath fixes up the types Go's mime table gets wrong or misses,
++// most importantly application/wasm which WebAssembly.instantiateStreaming
++// requires for its fast path.
++func contentTypeByPath(name string) string {
++	switch strings.ToLower(path.Ext(name)) {
++	case ".wasm":
++		return "application/wasm"
++	case ".js":
++		return "text/javascript; charset=utf-8"
++	case ".css":
++		return "text/css; charset=utf-8"
++	case ".html", ".htm":
++		return "text/html; charset=utf-8"
++	case ".json":
++		return "application/json; charset=utf-8"
++	case ".svg":
++		return "image/svg+xml"
++	case ".png":
++		return "image/png"
++	case ".ico":
++		return "image/x-icon"
++	}
++
++	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
++		return ct
++	}
++	return "application/octet-stream"
++}

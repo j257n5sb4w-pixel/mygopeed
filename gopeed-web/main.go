@@ -45,6 +45,16 @@ type TaskView struct {
 	Peers       int
 	Connections int
 	Path        string
+	// ParentID 非空表示这条任务属于某个任务组（批量下载聚合出的卡片）。
+	ParentID string
+	// DoneAt 是完成时间（RFC3339），只有 done 的任务才有。
+	DoneAt string
+	// ExtractStatus / ExtractProgress 是解压进度，卡片上按需显示。
+	ExtractStatus   string
+	ExtractProgress int
+	// FileCount / FilesDone 来自轻量状态的 files[]，用来显示「3/8 个文件」。
+	FileCount int
+	FilesDone int
 }
 
 // taskDetail 是详情弹窗的数据：完整的任务对象 + 实时统计（stats 只有运行中的任务才有）。
@@ -72,10 +82,14 @@ type app struct {
 	toast  string
 
 	// 新建任务弹窗
-	showNew  bool
-	newLink  string
-	newPath  string
-	creating bool
+	showNew      bool
+	newLink      string
+	newPath      string
+	creating     bool
+	newGroup     bool // 多条链接聚成一个任务组
+	newGroupName string
+	newSumAlgo   string // 校验和算法：md5 / sha1 / sha256（空=不校验）
+	newSum       string // 期望的十六进制摘要
 
 	// 登录（面板设了访问密码时）
 	needAuth  bool
@@ -126,11 +140,20 @@ type app struct {
 	fHttpCtime bool
 
 	// BT
-	fBtPort     string
-	fBtRatio    string
-	fBtTime     string
-	fBtKeep     bool
-	fBtTrackers string
+	fBtPort  string
+	fBtRatio string
+	fBtTime  string
+	fBtKeep  bool
+	// Tracker 改由后端订阅管理：订阅地址 + 手填 tracker，两者合并生效。
+	fBtSubURLs        string
+	fBtCustomTrackers string
+	fBtAutoUpdate     bool
+	fBtNoDHT          bool
+	fBtNoPEX          bool
+	// btState 是后端维护的订阅结果，只读展示（含每条订阅的 tracker 数量）。
+	btJobs []gProtocolJob
+	// btJobInfo 是「立即更新」后显示的一行状态（最近成功时间/失败次数）。
+	btJobInfo string
 
 	// 做种自动清理与启动续传（本机补丁）
 	fSeedClean     bool
@@ -140,6 +163,8 @@ type app struct {
 
 	// 面板不编辑的路径映射，保存时原样带回去
 	pathMappings []gPathMapping
+	// githubMirror 面板不编辑，但 PUT 整份替换必须原样带回去，否则镜像配置被清空
+	githubMirror *gGithubMirror
 
 	// 代理（界面在 HTTP 页里，不再单独开一个标签页）
 	fProxyAll      bool
@@ -190,6 +215,9 @@ func (a *app) firstPaint() {
 // ---------- 数据刷新 ----------
 
 // refresh 在后台 goroutine 里跑：抓任务、算视图，再回主线程写状态并重绘。
+//
+// 这是「全量」刷新：拉任务列表 + 任务组，顺带补一次状态。1.5 秒的轮询走
+// refreshStatus —— 它只打 /tasks/{id}/status，不重复拉整个任务列表。
 func (a *app) refresh(silent bool) {
 	cli := newClient(a.server, a.token)
 	ts, err := cli.tasks()
@@ -215,9 +243,23 @@ func (a *app) refresh(silent bool) {
 		return
 	}
 
+	// 任务组只用于在卡片上标出「批量」；拿不到也不影响主流程。
+	groupOf := map[string]string{}
+	if gs, err := cli.groups(); err == nil {
+		for _, g := range gs {
+			for _, id := range g.TaskIDs {
+				groupOf[id] = g.ID
+			}
+		}
+	}
+
 	views := make([]TaskView, 0, len(ts))
 	for _, t := range ts {
-		v := TaskView{ID: t.ID, Name: t.Name, Protocol: t.Protocol, Status: t.Status}
+		v := TaskView{ID: t.ID, Name: t.Name, Protocol: t.Protocol, Status: t.Status,
+			DoneAt: t.DoneAt, ParentID: groupOf[t.ID]}
+		if t.ParentID != "" {
+			v.ParentID = t.ParentID
+		}
 		if t.Meta != nil {
 			if t.Meta.Res != nil {
 				v.Size = t.Meta.Res.Size
@@ -241,6 +283,8 @@ func (a *app) refresh(silent bool) {
 			v.Speed = t.Progress.Speed
 			v.Uploaded = t.Progress.Uploaded
 			v.UploadSpeed = t.Progress.UploadSpeed
+			v.ExtractStatus = t.Progress.ExtractStatus
+			v.ExtractProgress = t.Progress.ExtractProgress
 		}
 		if v.Size > 0 {
 			v.Percent = float64(v.Downloaded) / float64(v.Size) * 100
@@ -249,8 +293,8 @@ func (a *app) refresh(silent bool) {
 			v.Percent = 100
 		}
 		if t.Status == "running" || t.Status == "wait" {
-			if st, err := cli.stats(t.ID); err == nil {
-				applyStats(&v, st)
+			if st, err := cli.status(t.ID); err == nil {
+				applyStatus(&v, st)
 			}
 		}
 		views = append(views, v)
@@ -277,6 +321,45 @@ func (a *app) refresh(silent bool) {
 	})
 }
 
+// applyStatus 把轻量状态合进视图。字段都是后端算好的，这里只做展示层换算。
+func applyStatus(v *TaskView, st *gTaskStatus) {
+	if st == nil {
+		return
+	}
+	if st.Status != "" {
+		v.Status = st.Status
+	}
+	// 总大小以 status 为准：HTTP 任务的 res.size 可能是 0，这里能拿到实际值。
+	if st.Total > 0 {
+		v.Size = st.Total
+	}
+	v.Downloaded = st.Downloaded
+	v.Speed = st.Speed
+	v.Uploaded = st.Uploaded
+	v.UploadSpeed = st.UploadSpeed
+	if st.ExtractStatus != "" {
+		v.ExtractStatus = st.ExtractStatus
+	}
+	v.ExtractProgress = st.ExtractProgress
+	if len(st.Files) > 0 {
+		v.FileCount = len(st.Files)
+		done := 0
+		for _, f := range st.Files {
+			if f.Size > 0 && f.Downloaded >= f.Size {
+				done++
+			}
+		}
+		v.FilesDone = done
+	}
+	if v.Size > 0 {
+		v.Percent = float64(v.Downloaded) / float64(v.Size) * 100
+	}
+	if v.Status == "done" {
+		v.Percent = 100
+	}
+}
+
+// applyStats 只在详情弹窗里用（那里要完整统计，不是高频路径）。
 func applyStats(v *TaskView, st map[string]any) {
 	if st == nil {
 		return
@@ -296,13 +379,67 @@ func applyStats(v *TaskView, st map[string]any) {
 	}
 }
 
-// poll 每 1.5 秒刷一次。
+// refreshStatus 是 1.5 秒的轻量轮询：只打 /tasks/{id}/status，重算进度条。
+//
+// 不再像以前那样每个任务拉一次 /stats（那是整份协议统计，任务一多就是纯浪费），
+// 也不重新拉任务列表 —— 列表由 refresh 负责，每 8 个 tick（约 12 秒）补一次。
+func (a *app) refreshStatus() bool {
+	// 只读主线程状态，拿一份 ID 快照就够
+	type target struct{ id, status string }
+	targets := make([]target, 0, len(a.tasks))
+	for _, v := range a.tasks {
+		if v.Status == "running" || v.Status == "wait" {
+			targets = append(targets, target{v.ID, v.Status})
+		}
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	cli := newClient(a.server, a.token)
+	type patch struct {
+		id string
+		st *gTaskStatus
+	}
+	got := make([]patch, 0, len(targets))
+	for _, t := range targets {
+		st, err := cli.status(t.id)
+		if err != nil {
+			continue
+		}
+		got = append(got, patch{t.id, st})
+	}
+	if len(got) == 0 {
+		return false
+	}
+	a.post(func() {
+		byID := make(map[string]*gTaskStatus, len(got))
+		for _, p := range got {
+			byID[p.id] = p.st
+		}
+		for i := range a.tasks {
+			if st, ok := byID[a.tasks[i].ID]; ok {
+				applyStatus(&a.tasks[i], st)
+			}
+		}
+		if a.win != nil {
+			a.win.Invalidate()
+		}
+	})
+	return true
+}
+
+// poll 每 1.5 秒刷一次：平时只打 /tasks/{id}/status，每 8 轮（约 12 秒）
+// 或任务全部结束时做一次全量刷新，保证新增/删除的任务不会漏掉。
 func (a *app) poll() {
+	tick := 0
 	for range time.Tick(1500 * time.Millisecond) {
 		if a.showDetail || a.detailBusy {
 			continue
 		}
-		a.refresh(true)
+		tick++
+		if tick%8 == 0 || !a.refreshStatus() {
+			a.refresh(true)
+		}
 	}
 }
 
@@ -502,6 +639,15 @@ func (a *app) row(c *ui.Context, t *ui.Theme, v TaskView) {
 				label = "?"
 			}
 			ui.Text(c, label).FontSize(10).Bold().TextColor(protoColor(v.Protocol, t))
+			// 任务组里的任务多给一个角标，避免和单独建的任务混在一起看不出关系
+			if v.ParentID != "" {
+				ui.Text(c, "组").
+					FontSize(9).Bold().
+					TextColor(t.TextMuted).
+					Padding(4, 1).
+					Radius(3).
+					Background(t.Border)
+			}
 			ui.Text(c, v.Name).FontSize(14).SingleLine().Grow(1)
 			ui.Text(c, statusText(v.Status)).FontSize(12).TextColor(statusColor(v.Status, t))
 		})
@@ -514,6 +660,15 @@ func (a *app) row(c *ui.Context, t *ui.Theme, v TaskView) {
 			p = 100
 		}
 		ui.Progress(c, p/100).Height(6)
+
+		// 解压阶段单独一行：进度条走的是下载量，解压进度和它无关
+		if v.ExtractStatus != "" && v.ExtractStatus != "none" && v.Status == "done" {
+			hint := "正在解压"
+			if v.ExtractProgress > 0 {
+				hint = fmt.Sprintf("正在解压 %d%%", v.ExtractProgress)
+			}
+			ui.Text(c, hint).FontSize(11).TextColor(t.Accent)
+		}
 
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			meta := fmt.Sprintf("%s / %s", human(v.Downloaded), human(v.Size))
@@ -528,6 +683,9 @@ func (a *app) row(c *ui.Context, t *ui.Theme, v TaskView) {
 			}
 			if v.Connections > 0 {
 				meta += fmt.Sprintf("  连接 %d", v.Connections)
+			}
+			if v.FileCount > 1 {
+				meta += fmt.Sprintf("  文件 %d/%d", v.FilesDone, v.FileCount)
 			}
 			if v.Path != "" {
 				meta += "  " + v.Path
@@ -595,6 +753,42 @@ func (a *app) act(id, what string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 		a.refresh(true)
+	}()
+}
+
+// triggerTrackerJob 让后端立刻跑一次 update-trackers，并把结果写进 btJobInfo。
+//
+// 订阅列表的抓取在后端做（面板是 wasm，跨域抓订阅地址会被 CORS 挡掉），
+// 所以这里只发一个触发请求，再读回任务状态。
+func (a *app) triggerTrackerJob() {
+	a.btJobInfo = "正在更新…"
+	go func() {
+		cli := newClient(a.server, a.token)
+		err := cli.triggerJob("bt", "update-trackers")
+		var info string
+		if err != nil {
+			info = "更新失败：" + err.Error()
+		} else if jobs, err := cli.jobs(); err == nil {
+			for _, j := range jobs {
+				if j.Protocol == "bt" && j.Name == "update-trackers" {
+					if j.LastSuccess != "" {
+						info = "上次成功：" + fmtTime(j.LastSuccess)
+					} else {
+						info = "已触发"
+					}
+					if j.Failures > 0 {
+						info += fmt.Sprintf("（连续失败 %d 次）", j.Failures)
+					}
+				}
+			}
+		}
+		if info == "" {
+			info = "已触发"
+		}
+		a.post(func() {
+			a.btJobInfo = info
+			a.invalidate()
+		})
 	}()
 }
 
@@ -701,35 +895,78 @@ func (a *app) bulk(what string) {
 func (a *app) create() {
 	links := strings.Split(strings.ReplaceAll(a.newLink, "\r\n", "\n"), "\n")
 	path := strings.TrimSpace(a.newPath)
+	group := a.newGroup
+	groupName := strings.TrimSpace(a.newGroupName)
+	sumAlgo := a.newSumAlgo
+	sumWant := strings.TrimSpace(a.newSum)
 	a.showNew = false
 	a.creating = true
 	go func() {
 		cli := newClient(a.server, a.token)
-		var errs []string
-		n := 0
+
+		// 收集有效链接
+		urls := make([]string, 0, len(links))
 		for _, link := range links {
-			link = strings.TrimSpace(link)
-			if link == "" {
-				continue
+			if link = strings.TrimSpace(link); link != "" {
+				urls = append(urls, link)
+			}
+		}
+		if len(urls) == 0 {
+			a.post(func() { a.creating = false })
+			a.toastOn("请先填写下载链接")
+			return
+		}
+
+		// 多条链接走批量接口：后端一次建完，还能顺便聚成任务组
+		if len(urls) > 1 {
+			reqs := make([]*gRequest, 0, len(urls))
+			for _, u := range urls {
+				reqs = append(reqs, &gRequest{URL: u})
 			}
 			var opts *gOptions
 			if path != "" {
 				opts = &gOptions{Path: path}
 			}
-			if _, err := cli.create(&gRequest{URL: link}, opts); err != nil {
-				errs = append(errs, err.Error())
+			ids, parent, err := cli.createBatch(reqs, opts, group, groupName)
+			a.post(func() {
+				a.creating = false
+				a.newLink = ""
+			})
+			if err != nil {
+				a.toastOn("批量添加失败：" + err.Error())
+			} else if parent != "" {
+				a.toastOn(fmt.Sprintf("已添加 %d 个任务，聚合为一个任务组", len(ids)))
 			} else {
-				n++
+				a.toastOn(fmt.Sprintf("已添加 %d 个任务", len(ids)))
+			}
+			time.Sleep(300 * time.Millisecond)
+			a.refresh(true)
+			return
+		}
+
+		// 单条：校验和只能按单文件比对，所以只在这个分支带 checksum
+		var opts *gOptions
+		if path != "" || sumWant != "" {
+			opts = &gOptions{Path: path}
+		}
+		if sumWant != "" {
+			algo := sumAlgo
+			if algo == "" {
+				algo = "sha256"
+			}
+			opts.Extra = map[string]any{
+				"checksum": gChecksum{Algorithm: algo, Expected: sumWant},
 			}
 		}
+		_, err := cli.create(&gRequest{URL: urls[0]}, opts)
 		a.post(func() {
 			a.creating = false
 			a.newLink = ""
 		})
-		if len(errs) > 0 {
-			a.toastOn(fmt.Sprintf("成功 %d 个，失败 %d 个：%s", n, len(errs), errs[0]))
+		if err != nil {
+			a.toastOn("添加失败：" + err.Error())
 		} else {
-			a.toastOn(fmt.Sprintf("已添加 %d 个任务", n))
+			a.toastOn("已添加任务")
 		}
 		time.Sleep(300 * time.Millisecond)
 		a.refresh(true)
@@ -810,7 +1047,11 @@ func (a *app) loadConfig(cfg *gConfig) {
 	a.fBtRatio = trimFloat(bt.SeedRatio)
 	a.fBtTime = strconv.FormatInt(bt.SeedTime, 10)
 	a.fBtKeep = bt.SeedKeep
-	a.fBtTrackers = strings.Join(bt.Trackers, "\n")
+	a.fBtSubURLs = strings.Join(bt.TrackerSubscribeURLs, "\n")
+	a.fBtCustomTrackers = strings.Join(bt.CustomTrackers, "\n")
+	a.fBtAutoUpdate = bt.AutoUpdateTrackers
+	a.fBtNoDHT = bt.DisableDHT
+	a.fBtNoPEX = bt.DisablePEX
 
 	sr := cfg.SeedAutoRemove
 	if sr == nil {
@@ -822,6 +1063,7 @@ func (a *app) loadConfig(cfg *gConfig) {
 	// 服务端没这个键时默认开启（与补丁的默认值一致）
 	a.fResumeOnStart = cfg.ResumeOnStart == nil || *cfg.ResumeOnStart
 	a.pathMappings = cfg.PathMappings
+	a.githubMirror = cfg.GithubMirror
 
 	px := cfg.Proxy
 	if px == nil {
@@ -876,6 +1118,7 @@ func (a *app) collectConfig() *gConfig {
 		},
 		ResumeOnStart: &resume,
 		PathMappings:  a.pathMappings,
+		GithubMirror:  a.githubMirror,
 		AutoTorrent: &gAutoTorrent{
 			Enable:              a.fTorrent,
 			DeleteAfterDownload: a.fTorrentDel,
@@ -923,11 +1166,15 @@ func (a *app) collectConfig() *gConfig {
 		UseServerCtime: a.fHttpCtime,
 	})
 	cfg.setProto("bt", gBTConf{
-		ListenPort: atoiOr(a.fBtPort, 0),
-		Trackers:   splitLines(a.fBtTrackers),
-		SeedKeep:   a.fBtKeep,
-		SeedRatio:  atofOr(a.fBtRatio, 1),
-		SeedTime:   int64(atoiOr(a.fBtTime, 7200)),
+		ListenPort:           atoiOr(a.fBtPort, 0),
+		SeedKeep:             a.fBtKeep,
+		SeedRatio:            atofOr(a.fBtRatio, 1),
+		SeedTime:             int64(atoiOr(a.fBtTime, 7200)),
+		TrackerSubscribeURLs: splitLines(a.fBtSubURLs),
+		CustomTrackers:       splitLines(a.fBtCustomTrackers),
+		AutoUpdateTrackers:   a.fBtAutoUpdate,
+		DisableDHT:           a.fBtNoDHT,
+		DisablePEX:           a.fBtNoPEX,
 	})
 	return cfg
 }
@@ -1000,6 +1247,18 @@ func (a *app) newDialog(c *ui.Context, t *ui.Theme) {
 		ui.TextArea(c, &a.newLink).Placeholder("https://example.com/file.iso\nmagnet:?xt=urn:btih:…").Height(120).AutoFocus()
 		ui.Text(c, "保存路径（留空用服务器默认目录）").FontSize(12).TextColor(t.TextMuted)
 		ui.TextInput(c, &a.newPath).Placeholder("/downloads")
+		ui.Divider(c)
+		// 多链接时可以把它们聚成一张卡片（任务组）
+		ui.Checkbox(c, &a.newGroup, "把多个链接聚成一个任务组")
+		if a.newGroup {
+			ui.TextInput(c, &a.newGroupName).Placeholder("任务组名称（留空自动按目录名生成）")
+		}
+		// 校验和只在单文件任务上有意义
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "校验和").FontSize(12).TextColor(t.TextMuted)
+			ui.TextInput(c, &a.newSumAlgo).Placeholder("sha256").Width(90)
+			ui.TextInput(c, &a.newSum).Placeholder("下载完成后比对的十六进制摘要，留空则不校验").Grow(1)
+		})
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if ui.Button(c, "取消").Clicked() {
 				a.showNew = false
@@ -1150,6 +1409,13 @@ func (a *app) detailBody(c *ui.Context, t *ui.Theme, d *taskDetail) {
 	if task.Meta != nil && task.Meta.Res != nil {
 		files = task.Meta.Res.Files
 	}
+
+	// BT 的 2.0 统计：piece 位图 + 节点明细。只有拉到 stats 时才画。
+	if task.Protocol == "bt" && d.Stats != nil {
+		a.pieceMapView(c, t, d.Stats)
+		a.peersTableView(c, t, d.Stats)
+	}
+
 	if len(files) == 0 {
 		return
 	}
@@ -1181,6 +1447,100 @@ func (a *app) detailBody(c *ui.Context, t *ui.Theme, d *taskDetail) {
 			}
 			if len(files) > n {
 				ui.Text(c, fmt.Sprintf("…… 还有 %d 个文件没列出", len(files)-n)).
+					FontSize(11).TextColor(t.TextMuted)
+			}
+		})
+	})
+}
+
+// pieceMapView 画 BT 的 piece 完成度位图（2.0 的 snapshot.pieceMap）。
+//
+// 位图是 bitset-v1：每个字节存 8 个有序 piece，低位在前，base64 编码。
+// 几百上千个 piece 时按格子上限抽样，保证一行画得下也不糊。
+func (a *app) pieceMapView(c *ui.Context, t *ui.Theme, m map[string]any) {
+	pm := pieceMapOf(m)
+	if pm == nil {
+		return
+	}
+	bits, err := base64.StdEncoding.DecodeString(pm.Data)
+	if err != nil || len(bits) == 0 {
+		return
+	}
+	ui.Divider(c)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "分块完成度").FontSize(12).Bold().Grow(1)
+		ui.Text(c, fmt.Sprintf("%d / %d 块", pm.Completed, pm.PieceCount)).
+			FontSize(11).TextColor(t.TextMuted)
+	})
+	// 目标格子数：既想看清分布，又不想画几千个矩形
+	const cells = 120
+	w := float32(560)
+	cellW := w / cells
+	ui.Row(c).Gap(0).Height(14).Children(func() {
+		for i := 0; i < cells; i++ {
+			// 把第 i 格映射到 piece 区间，只要区间里有已完成块就算「有」
+			from := i * pm.PieceCount / cells
+			to := (i + 1) * pm.PieceCount / cells
+			if to <= from {
+				to = from + 1
+			}
+			done := false
+			for p := from; p < to && p < pm.PieceCount; p++ {
+				byteIndex := p / 8
+				if byteIndex >= len(bits) {
+					break
+				}
+				if bits[byteIndex]&(1<<uint(p%8)) != 0 {
+					done = true
+					break
+				}
+			}
+			color := t.Border
+			if done {
+				color = t.Accent
+			}
+			ui.Box(c).Width(cellW).Height(14).Background(color)
+		}
+	})
+}
+
+// peersTableView 画 BT 的节点明细（2.0 的 runtime.peers[]）。
+// 按下载速度排序，最多列 12 行 —— 详情弹窗不是统计面板。
+func (a *app) peersTableView(c *ui.Context, t *ui.Theme, m map[string]any) {
+	peers := peersList(m)
+	if len(peers) == 0 {
+		return
+	}
+	sort.SliceStable(peers, func(i, j int) bool {
+		return peers[i].DownloadSpeed > peers[j].DownloadSpeed
+	})
+	ui.Divider(c)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "节点明细").FontSize(12).Bold().Grow(1)
+		ui.Text(c, fmt.Sprintf("%d 个连接", len(peers))).FontSize(11).TextColor(t.TextMuted)
+	})
+	const maxRows = 12
+	n := len(peers)
+	if n > maxRows {
+		n = maxRows
+	}
+	ui.Scroll(c).Height(float32(n)*22 + 6).Children(func() {
+		ui.Column(c).Gap(2).Children(func() {
+			for i := 0; i < n; i++ {
+				p := peers[i]
+				ui.Row(c).Gap(8).Children(func() {
+					ui.Text(c, p.Address).FontSize(11).Width(190).SingleLine()
+					ui.Text(c, p.Source+" / "+p.Transport).FontSize(10).
+						TextColor(t.TextMuted).Width(110).SingleLine()
+					if p.Client != "" {
+						ui.Text(c, p.Client).FontSize(10).
+							TextColor(t.TextMuted).Width(110).SingleLine()
+					}
+					ui.Text(c, rateText(p.DownloadSpeed)).FontSize(11).Grow(1)
+				})
+			}
+			if len(peers) > n {
+				ui.Text(c, fmt.Sprintf("…… 还有 %d 个节点没列出", len(peers)-n)).
 					FontSize(11).TextColor(t.TextMuted)
 			}
 		})
@@ -1411,7 +1771,20 @@ func (a *app) tabBT(c *ui.Context, t *ui.Theme) {
 	})
 	a.toggle(c, t, "重启后自动续传", "gopeed 重启后把上次没下完的任务自动继续；手动暂停的任务不会被拉起", &a.fResumeOnStart)
 	ui.Divider(c)
-	a.multiline(c, t, "Tracker 列表（一行一个）", "udp://tracker.opentrackr.org:1337/announce", 90, &a.fBtTrackers)
+	a.multiline(c, t, "Tracker 订阅地址（一行一个）", "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt", 76, &a.fBtSubURLs)
+	a.label(c, t, "后端每 24 小时拉一次这些列表，把结果并进下面的手填列表。列表内容由后端缓存，面板只显示状态。")
+	a.multiline(c, t, "手填 Tracker（一行一个）", "udp://tracker.opentrackr.org:1337/announce", 76, &a.fBtCustomTrackers)
+	a.toggle(c, t, "自动更新订阅", "关掉后只在上面点「立即更新」或手动触发任务时才去拉；开着就每天自动拉一次", &a.fBtAutoUpdate)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		if ui.Button(c, "立即更新 Tracker").Clicked() {
+			a.triggerTrackerJob()
+		}
+		if a.btJobInfo != "" {
+			ui.Text(c, a.btJobInfo).FontSize(11).TextColor(t.TextMuted)
+		}
+	})
+	a.toggle(c, t, "禁用 DHT", "关掉 DHT 网络（改完要重启下载器才生效）", &a.fBtNoDHT)
+	a.toggle(c, t, "禁用 PEX", "关掉 peer 交换（改完要重启下载器才生效）", &a.fBtNoPEX)
 }
 
 // tabNotify 是 webhook 与脚本。
@@ -1561,6 +1934,109 @@ func statNum(m map[string]any, key string) (float64, bool) {
 	return f, ok
 }
 
+// statsPart 取 stats 的 snapshot / runtime 子对象。
+//
+// 2.0 把统计拆成两半：snapshot 是任务停下后仍然有意义的数据（种子量、分享率、
+// piece 位图），runtime 只在 fetcher 活着时有效（节点列表、连接数）。
+// 老版本返回的是扁平结构，所以这里对两种形状都兼容。
+func statsPart(m map[string]any, key string) map[string]any {
+	if m == nil {
+		return nil
+	}
+	if v, ok := m[key].(map[string]any); ok {
+		return v
+	}
+	return nil
+}
+
+// statsRuntime 优先读 2.0 的 runtime；没有就退回扁平结构（1.x）。
+func statsRuntime(m map[string]any) map[string]any {
+	if rt := statsPart(m, "runtime"); rt != nil {
+		return rt
+	}
+	return m
+}
+
+// statsSnapshot 读 2.0 的 snapshot；没有就退回扁平结构。
+func statsSnapshot(m map[string]any) map[string]any {
+	if sn := statsPart(m, "snapshot"); sn != nil {
+		return sn
+	}
+	return m
+}
+
+// peersList 解析 runtime.peers[]，每行一个节点。
+func peersList(m map[string]any) []gPeerStats {
+	rt := statsRuntime(m)
+	if rt == nil {
+		return nil
+	}
+	arr, ok := rt["peers"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]gPeerStats, 0, len(arr))
+	for _, item := range arr {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		p := gPeerStats{}
+		p.Address, _ = row["address"].(string)
+		p.Client, _ = row["client"].(string)
+		p.Source, _ = row["source"].(string)
+		p.Transport, _ = row["transport"].(string)
+		if f, ok := statNum(row, "downloadSpeed"); ok {
+			p.DownloadSpeed = int64(f)
+		}
+		if f, ok := statNum(row, "uploadSpeed"); ok {
+			p.UploadSpeed = int64(f)
+		}
+		if f, ok := statNum(row, "pieceCount"); ok {
+			p.PieceCount = int(f)
+		}
+		if f, ok := statNum(row, "completion"); ok {
+			v := f
+			p.Completion = &v
+		}
+		if f, ok := statNum(row, "relevance"); ok {
+			v := f
+			p.Relevance = &v
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// pieceMapOf 解析 snapshot.pieceMap，画 BT 的完成度位图。
+func pieceMapOf(m map[string]any) *gPieceMap {
+	sn := statsSnapshot(m)
+	if sn == nil {
+		return nil
+	}
+	row, ok := sn["pieceMap"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	pm := &gPieceMap{}
+	if s, ok := row["encoding"].(string); ok {
+		pm.Encoding = s
+	}
+	if f, ok := statNum(row, "pieceCount"); ok {
+		pm.PieceCount = int(f)
+	}
+	if f, ok := statNum(row, "completedPieces"); ok {
+		pm.Completed = int(f)
+	}
+	if s, ok := row["data"].(string); ok {
+		pm.Data = s // base64
+	}
+	if pm.PieceCount == 0 {
+		return nil
+	}
+	return pm
+}
+
 func progressText(done, size int64) string {
 	if size <= 0 {
 		return human(done)
@@ -1596,19 +2072,27 @@ func taskHash(task *gTask) string {
 
 // peersText 显示「在线节点 / 总节点」，BT 只看这两个数。
 func peersText(m map[string]any) string {
-	act, _ := statNum(m, "activePeers")
-	tot, ok := statNum(m, "totalPeers")
+	rt := statsRuntime(m)
+	act, _ := statNum(rt, "activePeers")
+	tot, ok := statNum(rt, "totalPeers")
 	if !ok {
 		return ""
 	}
+	leech, hasLeech := statNum(rt, "connectedLeechers")
+	seed, hasSeed := statNum(rt, "connectedSeeders")
 	if act > 0 {
-		return fmt.Sprintf("%d / %d", int(act), int(tot))
+		s := fmt.Sprintf("%d / %d", int(act), int(tot))
+		if hasLeech && hasSeed {
+			s += fmt.Sprintf("（种 %d · 下 %d）", int(seed), int(leech))
+		}
+		return s
 	}
 	return fmt.Sprintf("%d", int(tot))
 }
 
 func seedRatioText(m map[string]any) string {
-	r, ok := statNum(m, "seedRatio")
+	sn := statsSnapshot(m)
+	r, ok := statNum(sn, "seedRatio")
 	if !ok {
 		return ""
 	}

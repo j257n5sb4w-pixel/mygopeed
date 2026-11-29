@@ -65,12 +65,119 @@ func CreateTaskBatch(w http.ResponseWriter, r *http.Request) {
 			WriteJson(w, model.NewErrorResult("param invalid: reqs", model.CodeInvalidParam))
 			return
 		}
-		taskIds, err := Downloader.CreateDirectBatch(&req)
+		result, err := Downloader.CreateDirectBatch(&req)
 		if err != nil {
 			WriteJson(w, model.NewErrorResult(err.Error()))
 			return
 		}
-		WriteJson(w, model.NewOkResult(taskIds))
+		WriteJson(w, model.NewOkResult(result))
+	}
+}
+
+// ReleaseResolve drops a cached resolve result so its fetcher is released
+// immediately instead of waiting for the create call or a restart.
+func ReleaseResolve(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	rid := vars["id"]
+	if rid == "" {
+		WriteJson(w, model.NewErrorResult("param invalid: id", model.CodeInvalidParam))
+		return
+	}
+	Downloader.ReleaseResolve(rid)
+	WriteJson(w, model.NewNilResult())
+}
+
+// GetTaskStatus returns the lightweight runtime status used for polling.
+func GetTaskStatus(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	taskId := vars["id"]
+	if taskId == "" {
+		WriteJson(w, model.NewErrorResult("param invalid: id", model.CodeInvalidParam))
+		return
+	}
+	status, err := Downloader.RuntimeStatus(taskId)
+	if err != nil {
+		if err == download.ErrTaskNotFound {
+			WriteJson(w, model.NewErrorResult("task not found", model.CodeTaskNotFound))
+			return
+		}
+		WriteJson(w, model.NewErrorResult(err.Error()))
+		return
+	}
+	WriteJson(w, model.NewOkResult(status))
+}
+
+// TaskGroupView is one task group plus the tasks that belong to it.
+type TaskGroupView struct {
+	download.TaskGroup
+	TaskIDs []string `json:"taskIds"`
+}
+
+// GetTaskGroups returns every task group with the ids of its member tasks.
+func GetTaskGroups(w http.ResponseWriter, r *http.Request) {
+	groups := Downloader.GetTaskGroups()
+	members := make(map[string][]string)
+	for _, task := range Downloader.GetTasks() {
+		if task.ParentID != "" {
+			members[task.ParentID] = append(members[task.ParentID], task.ID)
+		}
+	}
+	views := make([]*TaskGroupView, 0, len(groups))
+	for _, group := range groups {
+		ids := members[group.ID]
+		if len(ids) == 0 {
+			continue
+		}
+		views = append(views, &TaskGroupView{TaskGroup: *group, TaskIDs: ids})
+	}
+	WriteJson(w, model.NewOkResult(views))
+}
+
+// TriggerProtocolJob runs one protocol background job on demand.
+func TriggerProtocolJob(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	protocol := vars["protocol"]
+	name := vars["name"]
+	if protocol == "" || name == "" {
+		WriteJson(w, model.NewErrorResult("param invalid: protocol or name", model.CodeInvalidParam))
+		return
+	}
+	if err := Downloader.TriggerProtocolJob(r.Context(), protocol, name); err != nil {
+		if err == download.ErrProtocolJobNotFound {
+			WriteJson(w, model.NewErrorResult("protocol job not found", model.CodeInvalidParam))
+			return
+		}
+		WriteJson(w, model.NewErrorResult(err.Error()))
+		return
+	}
+	WriteJson(w, model.NewNilResult())
+}
+
+// GetProtocolJobs lists the registered protocol jobs and their state.
+func GetProtocolJobs(w http.ResponseWriter, r *http.Request) {
+	WriteJson(w, model.NewOkResult(Downloader.GetProtocolJobs()))
+}
+
+// MirrorCandidates returns the mirror URLs of one resource, official first.
+func MirrorCandidates(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	provider := vars["provider"]
+	if provider == "" {
+		WriteJson(w, model.NewErrorResult("param invalid: provider", model.CodeInvalidParam))
+		return
+	}
+	var req model.MirrorCandidatesReq
+	if ReadJson(r, w, &req) {
+		urls, err := Downloader.GetMirrorCandidates(provider, req.URL)
+		if err != nil {
+			if err == download.ErrMirrorProviderNotFound || err == download.ErrInvalidMirrorURL {
+				WriteJson(w, model.NewErrorResult(err.Error(), model.CodeInvalidParam))
+				return
+			}
+			WriteJson(w, model.NewErrorResult(err.Error()))
+			return
+		}
+		WriteJson(w, model.NewOkResult(model.MirrorCandidatesResp{URLs: urls}))
 	}
 }
 

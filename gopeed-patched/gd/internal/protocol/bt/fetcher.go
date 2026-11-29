@@ -35,6 +35,9 @@ type Fetcher struct {
 	ctl    *controller.Controller
 	config *config
 
+	// mu guards torrent and the derived statistics so a stats sample can not
+	// race with addTorrent/safeDrop.
+	mu      sync.Mutex
 	torrent *torrent.Torrent
 	meta    *fetcher.FetcherMeta
 	data    *fetcherData
@@ -76,6 +79,8 @@ func (f *Fetcher) initClient() (err error) {
 	cfg.Bep20 = fmt.Sprintf("-GP%s-", parseBep20())
 	cfg.ExtendedHandshakeClientVersion = fmt.Sprintf("Gopeed %s", base.Version)
 	cfg.ListenPort = f.config.ListenPort
+	cfg.NoDHT = f.config.DisableDHT
+	cfg.DisablePEX = f.config.DisablePEX
 	cfg.HTTPProxy = f.ctl.GetProxy(f.meta.Req.Proxy)
 	dnsResolver := &DnsCacheResolver{RefreshTimeout: 5 * time.Minute}
 	cfg.TrackerDialContext = dnsResolver.DialContext
@@ -191,21 +196,10 @@ func (f *Fetcher) Meta() *fetcher.FetcherMeta {
 	return f.meta
 }
 
-func (f *Fetcher) Stats() any {
-	var stats torrent.TorrentStats
-	if f.torrent != nil {
-		stats = f.torrent.Stats()
-	} else {
-		stats = torrent.TorrentStats{}
-	}
-	return &bt.Stats{
-		TotalPeers:       stats.TotalPeers,
-		ActivePeers:      stats.ActivePeers,
-		ConnectedSeeders: stats.ConnectedSeeders,
-		SeedBytes:        f.data.SeedBytes,
-		SeedRatio:        f.seedRadio(),
-		SeedTime:         f.data.SeedTime,
-	}
+func (f *Fetcher) Stats() *fetcher.Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.buildStats()
 }
 
 func (f *Fetcher) Progress() fetcher.Progress {
@@ -498,8 +492,8 @@ func (f *Fetcher) addTorrent(req *base.Request, fromUpload bool) (err error) {
 				}
 			}
 		}
-		if len(f.config.Trackers) > 0 {
-			for _, tracker := range f.config.Trackers {
+		if effective := f.config.effectiveTrackers(); len(effective) > 0 {
+			for _, tracker := range effective {
 				trackers[tracker] = true
 			}
 		}
@@ -610,11 +604,13 @@ func (fm *FetcherManager) AutoRename() bool {
 
 func (fm *FetcherManager) DefaultConfig() any {
 	return &config{
-		ListenPort: 0,
-		Trackers:   []string{},
-		SeedKeep:   false,
-		SeedRatio:  1.0,
-		SeedTime:   120 * 60,
+		ListenPort:           0,
+		SeedKeep:             false,
+		SeedRatio:            1.0,
+		SeedTime:             120 * 60,
+		TrackerSubscribeURLs: defaultTrackerSubscribeURLs(),
+		AutoUpdateTrackers:   true,
+		CustomTrackers:       []string{},
 	}
 }
 

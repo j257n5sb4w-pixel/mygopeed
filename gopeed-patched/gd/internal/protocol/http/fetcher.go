@@ -2,8 +2,13 @@ package http
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -268,6 +273,10 @@ type Fetcher struct {
 	// Resolve connection control
 	resolveCtx    context.Context
 	resolveCancel context.CancelFunc
+
+	// checksumFailed marks that the last completed download failed checksum
+	// verification, so the next retry must force a full redownload.
+	checksumFailed atomic.Bool
 }
 
 func (f *Fetcher) Setup(ctl *controller.Controller) {
@@ -329,6 +338,10 @@ func (f *Fetcher) Resolve(req *base.Request, opts *base.Options) error {
 		if extra.Connections <= 0 {
 			extra.Connections = 1
 		}
+	}
+	if err := extra.Checksum.Validate(); err != nil {
+		f.setState(stateError)
+		return err
 	}
 
 	f.setState(stateResolving)
@@ -614,15 +627,33 @@ func (f *Fetcher) doStart() error {
 		default:
 		}
 
+		// On a checksum mismatch the bytes on disk are known wrong, so every
+		// connection must be reset and the file truncated; resuming from bad
+		// data can never converge.
+		fullRedownload := f.checksumFailed.Swap(false)
+		if fullRedownload {
+			if err := os.Truncate(f.meta.SingleFilepath(), 0); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			f.resolveDataPos.Store(0)
+		}
+
 		f.connMu.Lock()
 		for _, conn := range f.connections {
-			// Reset connections that can be retried
-			if !conn.Completed && conn.State != connCompleted {
+			// On a normal error, only reset connections that didn't finish.
+			// "Completed" only means the download loop finished, not that the
+			// bytes were verified correct.
+			shouldReset := fullRedownload || (!conn.Completed && conn.State != connCompleted)
+			if shouldReset {
 				f.resetConnectionForRestart(conn)
 				conn.State = connNotStarted
 				conn.failed = false
 				conn.retryTimes = 0
 				conn.lastErr = nil
+				if fullRedownload {
+					conn.Completed = false
+					conn.Downloaded = 0
+				}
 			}
 		}
 		f.connMu.Unlock()
@@ -798,8 +829,13 @@ func (f *Fetcher) expandConnections() {
 			}
 			f.fileMu.Unlock()
 
-			f.setState(stateDone)
-			f.doneCh <- nil
+			err := f.verifyChecksum()
+			if err != nil {
+				f.setState(stateError)
+			} else {
+				f.setState(stateDone)
+			}
+			f.doneCh <- err
 			return
 		}
 
@@ -1555,16 +1591,63 @@ func (f *Fetcher) onDownloadComplete() {
 	}
 	f.fileMu.Unlock()
 
-	if finalErr != nil {
-		f.setState(stateError)
+	if finalErr == nil {
+		if chkErr := f.verifyChecksum(); chkErr != nil {
+			finalErr = chkErr
+			f.setState(stateError)
+		} else {
+			f.setState(stateDone)
+		}
 	} else {
-		f.setState(stateDone)
+		f.setState(stateError)
 	}
 
 	select {
 	case f.doneCh <- finalErr:
 	default:
 	}
+}
+
+// verifyChecksum checks the completed single file against the expected hash.
+// A mismatch is marked so the next start forces a full redownload: the bytes on
+// disk are known bad, so resuming from them can never converge.
+func (f *Fetcher) verifyChecksum() error {
+	if f.meta == nil || f.meta.Opts == nil {
+		return nil
+	}
+	extra, ok := f.meta.Opts.Extra.(*fhttp.OptsExtra)
+	if !ok || extra == nil || extra.Checksum.IsEmpty() {
+		return nil
+	}
+	chk := extra.Checksum
+	algo, supported := chk.NormalizedAlgorithm()
+	if !supported {
+		return fmt.Errorf("unsupported checksum algorithm: %s", chk.Algorithm)
+	}
+	var h hash.Hash
+	switch algo {
+	case "md5":
+		h = md5.New()
+	case "sha1":
+		h = sha1.New()
+	case "sha256":
+		h = sha256.New()
+	}
+	file, err := os.Open(f.meta.SingleFilepath())
+	if err != nil {
+		return fmt.Errorf("open file for checksum verification failed: %w", err)
+	}
+	defer file.Close()
+	if _, err := io.CopyBuffer(h, file, make([]byte, 64*1024)); err != nil {
+		return fmt.Errorf("calculate checksum failed: %w", err)
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	expected := strings.ToLower(strings.TrimSpace(chk.Expected))
+	if actual != expected {
+		f.checksumFailed.Store(true)
+		return fmt.Errorf("checksum mismatch: expected %s, got %s", expected, actual)
+	}
+	return nil
 }
 
 func (f *Fetcher) checkCompletion() bool {
@@ -1720,22 +1803,64 @@ func (f *Fetcher) Meta() *fetcher.FetcherMeta {
 	return f.meta
 }
 
-func (f *Fetcher) Stats() any {
+func (f *Fetcher) Stats() *fetcher.Stats {
 	f.connMu.Lock()
 	defer f.connMu.Unlock()
 
-	statsConnections := make([]*fhttp.StatsConnection, 0)
+	terminal := f.getState() == stateDone
+	connectionCount := len(f.connections)
+	prefetched := f.resolveDataPos.Load()
+	if connectionCount == 0 {
+		if terminal && f.meta != nil && f.meta.Res != nil && f.meta.Res.Size > prefetched {
+			prefetched = f.meta.Res.Size
+		}
+		if prefetched > 0 {
+			connectionCount = 1
+		}
+	}
+	connectionTotal := f.averageConnectionTotal(connectionCount)
+
+	statsConnections := make([]*fhttp.StatsConnection, 0, connectionCount)
 	for _, connection := range f.connections {
+		completed := connection.Completed || connection.State == connCompleted
+		if terminal && !connection.failed {
+			// A finished task has verified every byte it kept on disk, so a
+			// connection that never reached connCompleted is still complete.
+			completed = true
+		}
 		statsConnections = append(statsConnections, &fhttp.StatsConnection{
 			Downloaded: connection.Downloaded,
-			Completed:  connection.Completed,
+			Total:      connectionTotal,
+			Completed:  completed,
 			Failed:     connection.failed,
 			RetryTimes: connection.retryTimes,
 		})
 	}
-	return &fhttp.Stats{
-		Connections: statsConnections,
+	if len(statsConnections) == 0 && prefetched > 0 {
+		statsConnections = append(statsConnections, &fhttp.StatsConnection{
+			Downloaded: prefetched,
+			Total:      connectionTotal,
+			Completed:  terminal,
+		})
 	}
+	return &fetcher.Stats{
+		Snapshot: &fhttp.Stats{
+			Connections: statsConnections,
+		},
+	}
+}
+
+// averageConnectionTotal reports how many bytes each connection is expected to
+// carry, rounded up so the per-connection totals cover the whole resource.
+func (f *Fetcher) averageConnectionTotal(connectionCount int) int64 {
+	if f.meta == nil || f.meta.Res == nil || f.meta.Res.Size <= 0 || connectionCount <= 0 {
+		return 0
+	}
+	total := f.meta.Res.Size / int64(connectionCount)
+	if f.meta.Res.Size%int64(connectionCount) != 0 {
+		total++
+	}
+	return total
 }
 
 func (f *Fetcher) Progress() fetcher.Progress {

@@ -9,6 +9,10 @@
 
 ## 它是怎么工作的
 
+> **当前部署形态（单端口内嵌）**：面板产物被 `//go:embed` 编进了 gopeed 二进制，
+> 浏览器直接连 gopeed 的 8090，只有一个进程，**下面这张 Caddy 反代图是旧的双进程方案**，仅作历史参考。
+> 鉴权也从 Caddy 校验 `X-Panel-Key` 改成了 gopeed 自己认 `X-Panel-Key`（见「面板登录」一节）。
+
 ```
 浏览器
   │  加载 index.html + wasm_exec.js + app.wasm（约 20 MB，gzip 后 5 MB）
@@ -30,14 +34,17 @@ Caddy :8090 ──/api/*──▶ 反向代理 ──▶ gopeed 127.0.0.1:9999
 | --- | --- |
 | 顶栏 | 连接状态圆点（已连接 / 连接失败）、总速度、任务计数 |
 | 工具条 | ＋新建任务、全部 / 下载中 / 已完成 分段筛选、全部暂停、全部继续、刷新、搜索框、设置 |
-| 任务卡 | 协议徽章（HTTP / BT）、名称、状态、进度条、已下/总大小、↓ 速度、↑ 速度、节点数、连接数、保存路径、详情、暂停/继续、删除 |
-| 任务详情 | 点「详情」弹出，见下节；BT / HTTP 各显示自己那几项 |
-| 新建下载 | 多行链接批量添加、保存路径、解析后可勾选文件 |
+| 任务卡 | 协议徽章（HTTP / BT）、**「组」徽章**、名称、状态、进度条、已下/总大小、↓ 速度、↑ 速度、节点数、连接数、**文件 N/M**、**解压进度行**、保存路径、详情、暂停/继续、删除 |
+| 任务详情 | 点「详情」弹出，见下节；BT / HTTP 各显示自己那几项，BT 还有**分块位图**与**节点明细表** |
+| 新建下载 | 多行链接批量添加、保存路径、解析后可勾选文件、**校验和（算法 + 摘要）**、**多链接聚成任务组** |
 | 设置 | 7 个分页，覆盖 gopeed 全部配置项，见下节 |
-| 删除 | 弹确认框，可勾选「同时删除已下载的本地文件」 |
+| 删除 | 弹确认框，可勾选「同时删除已下载的本地文件」；按组 id 删会连组目录一起删 |
 | 登录 | 面板可设访问密码，`/api/*` 由 Caddy 校验；推送接口不受影响 |
 
-数据每 1.5 秒自动刷新；只在任务处于 `running` / `wait` 时才补拉 `/stats`，避免无谓请求。
+**刷新策略（2026-11-29 改）**：不再每 1.5 秒拉一次全量任务。
+每次 tick 只对 `running` / `wait` 的任务打 `GET /api/v1/tasks/{id}/status`（轻量计数），
+**每 8 个 tick（约 12 秒）才拉一次全量 `GET /api/v1/tasks` + `GET /api/v1/task-groups`**；
+没有跑着的任务时也会走全量。任务多的时候省掉的正是 `meta.res.files` 那一大坨。
 
 支持的协议：`http/https`、`bt`（磁力链 / `.torrent` URL / base64）。ed2k 已从本机二进制里移除。
 `ftp` / `sftp` / `thunder` 会被服务端拒绝（`unsupported protocol`）。
@@ -50,13 +57,22 @@ meta，列表接口不带 `createdAt`）和 `GET /api/v1/tasks/{id}/stats`（实
 | 协议 | 额外显示的字段 |
 | --- | --- |
 | 全部 | 状态、进度（已下/总大小 + 百分比）、大小、已下载、↓/↑ 速度、保存路径、创建时间、任务 ID、来源 |
-| `bt` | InfoHash（40 位）、节点（在线/总）、分享率 |
-| `http` | 是否支持断点续传、连接数、完整下载地址 |
+| `bt` | InfoHash（40 位）、节点（在线/总 + **种/下**）、分享率、**分块完成度位图**、**节点明细表**（地址 / 来源+传输 / 客户端 / ↓速度） |
+| `http` | 是否支持断点续传、连接数（含每连接 `total`）、完整下载地址 |
+
+BT 的那两块是 2.0 回移带来的新数据（`stats.snapshot.pieceMap` 与 `stats.runtime.peers`）：
+
+- **分块完成度**：`pieceMap` 是 `bitset-v1`（一字节 8 个 piece、LSB 优先），面板 base64 解码后
+  压成 120 格，每格代表 `pieceCount/120` 个 piece 的区间，区间内任一 piece 完成就点亮。
+- **节点明细**：按下载速度降序，最多列 12 行，超出显示「还有 N 个节点没列出」。
+  `source` 是发现来源（tracker/dht/pex/incoming/direct/holepunch），`transport` 是传输层（tcp/utp/webrtc）。
+- 任务 `done` 之后面板不再拉 `/stats`，详情页读的是后端持久化的 `snapshot`（`runtime` 为空）——
+  所以**重启后已完成的 BT 任务仍能看到分块位图和分享率**，但看不到当时的节点列表（那本来也没意义）。
 
 「来源」对 BT 只显示「种子文件（内嵌 base64）」——`meta.req.url` 是几 KB 的
 data URI，原样铺出来没法看。文件列表超过 200 条只列前 200 条。
 
-弹窗里有「刷新」按钮重新取一次；关闭后列表照常每 1.5 秒刷新。
+弹窗里有「刷新」按钮重新取一次；关闭后列表照常刷新。
 
 实现上有两个坑，改这块代码时注意：
 
@@ -82,7 +98,11 @@ data URI，原样铺出来没法看。文件列表超过 200 条只列前 200 �
 | BT | 做种到分享率 | `protocolConfig.bt.seedRatio` |
 | BT | 做种时长（秒） | `protocolConfig.bt.seedTime` |
 | BT | 一直做种不自动停 | `protocolConfig.bt.seedKeep` |
-| BT | Tracker 列表（一行一个） | `protocolConfig.bt.trackers` |
+| BT | Tracker 订阅地址（一行一个） | `protocolConfig.bt.trackerSubscribeUrls`（2.0 回移，默认 11 条） |
+| BT | 手填 Tracker（一行一个） | `protocolConfig.bt.customTrackers`（2.0 回移，替代 1.x 的 `trackers`） |
+| BT | 自动更新订阅 | `protocolConfig.bt.autoUpdateTrackers`（默认 true，后台每 24 小时拉一次） |
+| BT | 立即更新 Tracker | `POST /api/v1/protocols/bt/jobs/update-trackers/trigger`（同步，最长 90 秒） |
+| BT | 禁用 DHT / 禁用 PEX | `protocolConfig.bt.disableDht` / `disablePex`（**改完要重启进程**） |
 | BT | 做种自动清理任务 | `seedAutoRemove.enable`（本机补丁字段） |
 | BT | 目标分享率 | `seedAutoRemove.ratio`，0 = 不按分享率判断 |
 | BT | 无上传清理（分钟） | `seedAutoRemove.idleMinutes`，0 = 不看空闲；后台每 10 分钟扫一次 |
@@ -95,10 +115,18 @@ data URI，原样铺出来没法看。文件列表超过 200 条只列前 200 �
 | 连接 | 服务器地址、API Token | 只存浏览器 `localStorage`，不上传服务器 |
 
 **关键实现约束**：`PUT /api/v1/config` 是**整份替换**，不是按字段合并
-（`pkg/download/downloader.go:952` 直接把入参赋给 `d.cfg.DownloaderStoreConfig`）。
+（`pkg/download/downloader.go` 直接把入参赋给 `d.cfg.DownloaderStoreConfig`）。
 所以保存时 `collectConfig()` 必须把所有字段填满，漏一个就会把它清成零值；
 `extra` 这类界面上不展示的字段也要读出来原样带回去。
 曾因为只提交 4 个字段，把 `protocolConfig` / `proxy` / `webhook` / `script` 整段清空。
+
+面板**不展示但必须原样带回去**的字段（漏了就等于删配置）：
+
+- `githubMirror`（2.0 回移的 GitHub 镜像配置，4 个内置源）——`app` 里存 `githubMirror`，
+  `loadConfig` 记住、`collectConfig` 原样写回。
+- `protocolConfig.bt.state`（后端维护的 Tracker 订阅缓存）——面板根本不解析它，
+  但后端 `PutConfig` 里加了 `mergeProtocolState`：入参没有 `state` 键时自动从旧配置补回，
+  所以面板漏传也不会丢。
 
 另外 `Task.Name` 不受 `PATCH /tasks/{id}` 影响（那只改 req/opts），改名只能在建任务时给 `opts.name`。
 
@@ -119,26 +147,28 @@ D:\DSH\_mygo\gopeed-web\
 
 ## 构建
 
-必须用 **pwsh**（bash 下 Go 会因命名管道受限失败），并且重设 `TMP`/`TEMP`：
+在**本机这套受限环境**里，用 bash + 显式 `GOCACHE`/`GOTMPDIR` 更稳（新起 pwsh 也行，但沙箱会挡 `%TEMP%`）：
 
-```powershell
-cd D:\DSH\_mygo\gopeed-web
-$env:Path = "D:\DSH\.tools\go1.27.3\go\bin;" + $env:Path
-$env:GOPATH = "D:\DSH\_work\gopath"; $env:GOCACHE = "D:\DSH\_work\gocache"
-$env:GOPROXY = "https://goproxy.cn,direct"; $env:GOSUMDB = "off"; $env:GOFLAGS = "-mod=mod"
-$env:TMP = "D:\DSH\_work\tmp"; $env:TEMP = "D:\DSH\_work\tmp"
-$env:GOOS = "js"; $env:GOARCH = "wasm"
+```bash
+cd /d/DSH/_mg/mygopeed-main/gopeed-web
+export PATH=/d/DSH/.tools/go1.27.3/go/bin:$PATH \
+       GOMODCACHE=/d/DSH/.tools/gomodcache GOPATH=/d/DSH/.tools/gopath \
+       GOCACHE=/d/DSH/.gocache GOTMPDIR=/d/DSH/.gotmp \
+       GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 \
+       GOOS=js GOARCH=wasm
 
-go vet ./...
-go build -o app.wasm .
-Copy-Item app.wasm web\app.wasm -Force
+go build -o web/app.wasm .     # 不要加 -trimpath，也不要 -ldflags="-s -w" 之外的花样
 ```
+
+- **`go vet` 在本机跑不了**：`vet.exe -flags failed: pipe: Access is denied`（沙箱管道限制）。用 `go build` 代替。
+- **绝对不要加 `-trimpath`**：加了面板会永久停在「正在加载…」。
+- 想跑通必须先 `GOPROXY=https://goproxy.cn,direct go mod download`（模块缓存在 `.tools/gomodcache`），之后才能 `GOPROXY=off` 离线编。
 
 改完界面记得把 `web/index.html` 里两处 `app.wasm?v=...` 的版本号加一：Caddy 虽然给
 `/app.wasm` 发了 `Cache-Control: no-cache`，但 wasm 有 20 MB，换一个 URL 最省心。
 标题旁边的 `v2` 是构建标记，同样用来确认浏览器加载到了新产物（改一次加一）。
 
-预压缩（`file_server { precompressed gzip }` 需要同名 `.gz`）：
+预压缩（`file_server { precompressed gzip }` / 内嵌版 `webStaticHandler` 都需要同名 `.gz`）：
 
 ```powershell
 cd web
@@ -151,8 +181,11 @@ for n in ['app.wasm','index.html','wasm_exec.js']:
 
 ## 部署
 
+**当前是单端口内嵌**：面板产物放进 `gopeed-patched/gd/cmd/web/dist/`，用 `//go:embed` 编进 gopeed 二进制，
+一个进程、一个端口（8090）。下面的静态文件 + Caddy 是**旧的双进程方案**，只在不想重新编译二进制时才有用。
+
 ```bash
-# 1) 静态文件
+# 1) 静态文件（旧方案）
 mkdir -p /srv/gopeed-web
 # 把 web/ 下 6 个文件（app.wasm、*.gz、index.html、wasm_exec.js）传进去
 
@@ -163,12 +196,36 @@ caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
 ```
 
-Caddy 配置要点：
+Caddy 配置要点（旧方案）：
 
 - `:8090` 纯 HTTP，`encode zstd gzip`，`application/wasm` 由系统 `/etc/mime.types` 提供（已含）。
 - `handle /api/*` 反代到 `127.0.0.1:9999`。
 - `file_server { precompressed gzip }` 直接发 `.gz`。
 - `@wasm` 加 `Cache-Control: no-cache`，避免浏览器拿旧 wasm。
+
+### 单端口内嵌（当前方案）
+
+```bash
+# 1) 把面板产物拷进源码树（cmd/web/dist 不进 git，必须自己放）
+cp gopeed-web/web/{app.wasm,app.wasm.gz,index.html,index.html.gz,wasm_exec.js,wasm_exec.js.gz} \
+   gopeed-patched/gd/cmd/web/dist/
+
+# 2) 编 web 版（-tags web 才会走 cmd/web 而不是 headless 入口）
+cd gopeed-patched/gd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "nosqlite,web" -buildvcs=false \
+  -ldflags "-s -w" -o gopeed ./cmd/web
+
+# 3) 跑起来（-p 口令留空 = 不启用面板鉴权；-T 是 API token，和面板口令不能混用）
+./gopeed -A 0.0.0.0 -P 8090 -d /app/storage -u gopeed -p '<your-password>' \
+         --white-download-dirs /downloads
+```
+
+- **`-p` 非空时必须同时给 `-u`**，否则启动报 `web authentication username and password are required`。
+- **不要设 `-T`（ApiToken）**：它会让 `/`、`/app.wasm` 这类静态资源也 401，面板直接打不开。
+  面板走的是 `X-Panel-Key`（`base64(用户名:口令)`），由 `pkg/rest/server.go` 的中间件校验。
+- 覆盖正在运行的二进制前先停进程，Windows 上直接 `cp` 会报 `Device or resource busy`。
+- 产物约 85 MB（含未压缩 wasm）。想瘦身可以把 `web/app.wasm` 从 `dist/` 里去掉只留 `.gz`——
+  但要求客户端一定支持 gzip，不推荐。
 
 ## 删除任务
 
@@ -183,27 +240,30 @@ Caddy 配置要点：
 
 ## 面板登录
 
-`/api/*` 由 Caddy 校验请求头 `X-Panel-Key`，值 = `base64(用户名:密码)`。
-没带或不对就 401，面板会自动切到登录页（顶栏显示「需要登录」）。
+**当前（单端口内嵌）**：`/api/*` 由 gopeed 自己的中间件校验请求头 `X-Panel-Key`，值 = `base64(用户名:密码)`，
+用户名口令来自启动参数 `-u` / `-p`。没带或不对就 401，面板自动切到登录页（顶栏显示「需要登录」）。
 
 当前口令：**`gopeed` / `<your-password>`**
 
 改密码：
 
 ```bash
-printf 'gopeed:新密码' | base64 | tr -d '\n'     # 得到新的密钥
-# 把 /etc/caddy/Caddyfile 里 :8090 站点的 X-Panel-Key 换成新值
-caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+printf 'gopeed:新密码' | base64 | tr -d '\n'     # 面板端存的 key
+# 同时把启动参数里的 -p 改成新口令重启进程（服务端要能算出同一个 key）
 ```
 
-注意两点：
+注意三点：
 
 - 用自定义头而不是 HTTP Basic，是因为 Basic 的 401 会带 `WWW-Authenticate`，
   浏览器会弹它自己的原生登录框，和面板的登录页打架。
 - 登录状态存在 `localStorage["gopeed.panelkey"]`。改了密码后老浏览器里存的还是旧值，
   在登录页重新输一次即可（或清掉这条 localStorage）。
+- **`-p` 为空 = 完全不鉴权**，谁都能进面板和打 API。只在内网/单机时这么用。
 
-**`/api/*` 只认这两把钥匙，没有别的免登录接口。** 以前有一套给 anime-go 用的推送接口
+> **旧的双进程方案**：`/api/*` 由 Caddy 校验同一个 `X-Panel-Key`，Caddyfile 里硬编码。
+> 现在 gopeed 自己就能校验，Caddy 那层可以去掉；`caddy-gopeed.conf` 留作参考。
+
+**`/api/*` 只认这两把钥匙（`X-Panel-Key` 和 `X-Api-Token`），没有别的免登录接口。** 以前有一套给 anime-go 用的推送接口
 （`/push`、`/status`、`/jobs`、`/cleanup`，走 8091 端口的 `gopeed-push` 网关），已经拆掉了：
 改名与路径映射都做进了 gopeed 本体，anime-go 现在直连 `/api/v1/tasks`，用 `X-Api-Token` 那把钥匙。
 
@@ -298,6 +358,48 @@ curl -X DELETE "http://127.0.0.1:9999/api/v1/tasks/<任务ID>?force=true"   -H '
 
 按 `path.Clean` 之后的最长 `from` 前缀匹配，剩下的路径原样拼到 `to` 后面；没命中就原样使用。
 
+### 校验和（2.0 回移）
+
+```bash
+curl -X POST http://127.0.0.1:9999/api/v1/tasks -H 'X-Api-Token: ...' -H 'Content-Type: application/json' -d '{
+  "req":  {"url": "https://example.com/a.iso"},
+  "opts": {"path": "/downloads",
+           "extra": {"checksum": {"algorithm": "sha256", "expected": "8e4b9e97a523..."}}}
+}'
+```
+
+- 算法 `md5` / `sha1` / `sha256`（也接受 `sha-1` / `sha-256`），`expected` 必须是 hex 且长度对得上。
+- 写错算法或长度：**`POST /api/v1/tasks` 当场就报错**，不会先下一个大文件再告诉你。
+- 下完校验失败 → 任务 `error`，`msg` 是 `checksum mismatch: expected X, got Y`；重试会**从头全量重下**。
+- 只支持单文件 HTTP 任务。
+
+### 任务组（2.0 回移）
+
+```bash
+curl -X POST http://127.0.0.1:9999/api/v1/tasks/batch -H 'X-Api-Token: ...' -H 'Content-Type: application/json' -d '{
+  "reqs": [{"req": {"url": "https://example.com/01.mp4"}},
+           {"req": {"url": "https://example.com/02.mp4"}}],
+  "group": true,
+  "groupName": "某番 第一季",
+  "opts": {"path": "/downloads"}
+}'
+# → {"code":0,"data":{"taskIds":["id1","id2"],"parentId":"grp1"}}
+```
+
+组目录 = `<opts.path>/<groupName>`（重名自动加 `(1)`）。`opts.path` 留空时任务直接落进组目录。
+删组：`DELETE /api/v1/tasks?id=<parentId>&force=true` —— 成员任务一起删，`force=true` 时连组目录一起 `RemoveAll`。
+
+### 轻量状态轮询（2.0 回移）
+
+任务多的时候别拉 `GET /api/v1/tasks`，用这个：
+
+```bash
+curl http://127.0.0.1:9999/api/v1/tasks/<任务ID>/status -H 'X-Api-Token: ...'
+```
+
+只回 `status/used/speed/downloaded/total/uploadSpeed/uploaded/extractStatus/extractProgress/files[]`，
+没有 `meta`，体积是完整任务对象的零头。
+
 ## 已知限制
 
 | 限制 | 说明 |
@@ -307,7 +409,10 @@ curl -X DELETE "http://127.0.0.1:9999/api/v1/tasks/<任务ID>?force=true"   -H '
 | 浏览器不支持 | 原生菜单栏、托盘、系统通知、全局快捷键、文件对话框（这些是桌面版能力） |
 | 不能改任务名 | gopeed 的 `PATCH /tasks/{id}` 不改 `Task.Name`，UI 里没做改名 |
 | 重启后是否续传 | 原生 gopeed 启动时把非 `done`/`error` 的任务置为 `pause`，要手动点继续；本仓库的 gopeed 补丁加了 `resumeOnStart`（默认开），在面板 BT 页可关 |
-| 进度分母 | 用 `meta.res.size`；`progress.used` 是**耗时纳秒**不是字节数，不能拿来算百分比 |
+| 进度分母 | 用 `meta.res.size` / `/status` 的 `total`；`progress.used` 是**耗时纳秒**不是字节数，不能拿来算百分比 |
+| 校验和只覆盖单文件 HTTP | 多文件任务、BT 种子任务不做校验（后端 `verifyChecksum` 读的是 `SingleFilepath()`） |
+| DHT/PEX 改动要重启 | anacrolix 客户端的 `NoDHT`/`DisablePEX` 是建 client 时读的，改了配置得重启进程 |
+| Tracker 订阅状态不展示细节 | 面板只显示「上次成功 / 失败次数」，每个订阅源的 `trackerCount` 在 `protocolConfig.bt.state` 里，没做 UI |
 
 ## gopeed API 的坑（编码时踩过的）
 
@@ -315,10 +420,21 @@ curl -X DELETE "http://127.0.0.1:9999/api/v1/tasks/<任务ID>?force=true"   -H '
 2. `opts.name` 会**替换落盘文件名**，破坏 `.torrent` 后缀判定（autoTorrent）和压缩包后缀判定（autoExtract）。UI 故意不提供改名。
 3. HTTP 单文件资源的 `res.name` / `res.size` 常为空，真值在 `res.files[0]`。
 4. `PUT /tasks/{id}/pause` 对已暂停的任务返回 `{"code":1000,"msg":"task not found"}` —— 这是「无需操作」，不是错误，客户端已吞掉。
-5. `POST /resolve` 返回的 `rid` **只能用一次**。
+5. ~~`POST /resolve` 返回的 `rid` **只能用一次**~~ —— 2.0 回移后有了正规解法：`POST /tasks` 用完即释放，
+   不想建任务就 `DELETE /api/v1/resolve/{id}` 显式释放（幂等，未知 id 也回 200）。
 6. 磁力链 `resolve` 可能超过 30 秒，客户端对 resolve 用 120 秒超时的连接。
 7. `DELETE /tasks/{id}?force=true` 才会连文件一起删。
 8. BT 任务 force 删除偶发 nil pointer panic（`internal/protocol/bt/fetcher.go:146`），任务仍会被删掉。
+   2.0 回移时给 `Fetcher` 加了 `mu sync.Mutex`，`Progress()` 现在也包了 recover，这条基本不再触发。
+9. **`POST /api/v1/tasks/batch` 的返回从数组变成了对象**：`{"taskIds":[...],"parentId":"..."}`。
+   旧面板解 `[]string` 会直接报解析错，客户端已同步改（`createBatch` 返回 `([]string, string, error)`）。
+10. **`GET /api/v1/tasks/{id}/status` 在 BT resolving 期间可能只回计数**：后端用 `TryLock`，
+    拿不到 `task.lock` 就直接返回已采样的数字（`downloaded`/`speed` 准，`files` 可能是空的）。
+    这不是 bug，别为了「数据完整」去加锁——加了就会卡死 30 秒（真踩过）。
+11. **`GET /api/v1/tasks/{id}/stats` 的 `snapshot` 可能是 `null`**：BT 恢复存储/校验分块期间
+    后端宁可回 null 也不回全空位图。客户端要判空，别把 null 当「一块都没下」。
+12. **`POST /api/v1/protocols/{p}/jobs/{n}/trigger` 是同步的**，后端等任务跑完才回（最长 job 的 Timeout，
+    `update-trackers` 是 90 秒）。客户端必须用长超时连接，默认 20 秒必然 `context deadline exceeded`。
 
 ## MyGo 的坑（编码时踩过的）
 
@@ -357,5 +473,19 @@ MyGo 是立即模式 UI（Go → WebAssembly，canvas 绘制），有两处行�
 - 搜索过滤（无匹配时显示「没有符合条件的任务」）
 - 分段筛选、全部暂停 / 全部继续、删除
 - HTTP / BT 两种任务都能建，`ed2k://` 与 `ftp://` 正确报 `unsupported protocol`
+
+**2026-11-29（2.0 回移后的复测）**：单端口 web 版（`-u gopeed -p testpass`，8090）在 Edge 157 里逐项点过：
+
+- 登录 → 主界面「已连接」；三个任务卡都渲染出 `HTTP` 角标 + **「组」角标**（批量建的两个）
+- 设置弹窗 5 个分页全部正常；BT 页滚到底能看到「Tracker 订阅地址（11 条）」「手填 Tracker」
+  「自动更新订阅」开关「立即更新 Tracker」按钮「禁用 DHT」「禁用 PEX」
+- 点「立即更新 Tracker」→ 按钮变「正在更新…」→ 回填「上次成功：<时间>」；
+  后端 `state.trackerSubscriptionStatuses` 里出现真实抓取结果
+  （`XIU2/all.txt` → `{"success":true,"trackerCount":134}`，`best.txt` 该源本机不可达 → `success:false`，属预期）
+- 后端侧另跑了两轮脚本（`smoke.py` / `check2.py`），覆盖：`/status`、`/task-groups`、
+  `DELETE /resolve/{id}` 三次幂等、`batch` 返回 `{taskIds,parentId}`、组删除连带目录、
+  `/protocols/jobs` 与 trigger 404 分支、`/mirrors/github/candidates`（官方链永远第一）、
+  checksum 三种非法输入 + 失败路径 + 成功路径、`PUT /config` 整份回存不丢 `state`/`githubMirror`、
+  1.x `trackers` → `customTrackers` 自动迁移、`disableDht/disablePex` 持久化
 
 部署后清理：远端任务数 0，`downloadDir=''`、`maxRunning=5`、`autoTorrent=false`、`autoExtract=false`，`/tmp` 无残留。

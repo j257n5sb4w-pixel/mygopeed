@@ -1,6 +1,7 @@
 package download
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -30,6 +31,12 @@ import (
 const (
 	// task info bucket
 	bucketTask = "task"
+	// task group bucket
+	bucketTaskGroup = "task_group"
+	// task statistics snapshot bucket
+	bucketTaskStats = "task_stats"
+	// protocol job state bucket
+	bucketProtocolJobs = "protocol_jobs"
 	// task download data bucket
 	bucketSave = "save"
 	// protocol-level shared client state bucket
@@ -102,6 +109,11 @@ type Downloader struct {
 	watchedTasks sync.Map
 	listener     Listener
 
+	// groups holds the task groups created by batch requests.
+	groups map[string]*TaskGroup
+	// protocolJobs runs periodic per-protocol jobs (tracker subscriptions...).
+	protocolJobs *protocolJobScheduler
+
 	lock               *sync.Mutex
 	fetcherMapLock     *sync.RWMutex
 	checkDuplicateLock *sync.Mutex
@@ -129,6 +141,7 @@ func NewDownloader(cfg *DownloaderConfig) *Downloader {
 		fetcherCache: make(map[string]fetcher.Fetcher),
 		waitTasks:    make([]*Task, 0),
 		storage:      cfg.Storage,
+		groups:       make(map[string]*TaskGroup),
 
 		lock:               &sync.Mutex{},
 		fetcherMapLock:     &sync.RWMutex{},
@@ -148,7 +161,7 @@ func NewDownloader(cfg *DownloaderConfig) *Downloader {
 
 func (d *Downloader) Setup() error {
 	// setup storage
-	if err := d.storage.Setup([]string{bucketTask, bucketSave, bucketProtocolState, bucketConfig, bucketExtension, bucketExtensionStorage}); err != nil {
+	if err := d.storage.Setup([]string{bucketTask, bucketTaskGroup, bucketSave, bucketTaskStats, bucketProtocolState, bucketProtocolJobs, bucketConfig, bucketExtension, bucketExtensionStorage}); err != nil {
 		return err
 	}
 	// load config from storage
@@ -225,6 +238,28 @@ func (d *Downloader) Setup() error {
 	}
 	d.extensions = extensions
 
+	// load task groups and reattach every task to its group
+	var groups []*TaskGroup
+	if err = d.storage.List(bucketTaskGroup, &groups); err != nil {
+		return err
+	}
+	for _, group := range groups {
+		if group == nil {
+			continue
+		}
+		d.groups[group.ID] = group
+	}
+	for _, task := range d.tasks {
+		if task.ParentID == "" {
+			continue
+		}
+		if _, ok := d.groups[task.ParentID]; !ok {
+			// The group was deleted but the task survived; keep the task as a
+			// standalone entry instead of pointing at a missing group.
+			task.ParentID = ""
+		}
+	}
+
 	// Auto-cleanup non-existing tasks on startup
 	d.cleanupNonExistingTasks()
 
@@ -232,6 +267,7 @@ func (d *Downloader) Setup() error {
 	// background loop that drops BT tasks which have seeded long enough.
 	d.startResumeOnStart(d.resumeOnStartIDs)
 	d.startSeedAutoRemove()
+	d.startProtocolJobs()
 
 	// handle upload
 	go func() {
@@ -284,6 +320,14 @@ func (d *Downloader) Setup() error {
 							task.Progress.Uploaded = currentUploaded
 						}
 						d.emit(EventKeyProgress, task)
+
+						// Stats are pulled on the same cadence as speed so
+						// fetchers stay storage-agnostic. Runtime is refreshed
+						// in memory every tick, while only a changed durable
+						// Snapshot reaches bucketTaskStats.
+						if err := d.captureTaskStats(task, true, false); err != nil {
+							d.Logger.Warn().Err(err).Msgf("persist task stats failed, task id: %s", task.ID)
+						}
 
 						// store fetcher progress when download/upload data changed
 						if !downloadDataChanged && !uploadDataChanged {
@@ -493,20 +537,71 @@ func (d *Downloader) CreateDirect(req *base.Request, opts *base.Options) (taskId
 	return d.doCreate(fetcher, initOpt)
 }
 
-func (d *Downloader) CreateDirectBatch(req *base.CreateTaskBatch) (taskId []string, err error) {
-	taskIds := make([]string, 0)
-	for _, ir := range req.Reqs {
-		opts := ir.Opts
-		if opts == nil {
-			opts = req.Opts
+func (d *Downloader) CreateDirectBatch(req *base.CreateTaskBatch) (result *CreateTaskBatchResult, err error) {
+	result = &CreateTaskBatchResult{TaskIDs: make([]string, 0, len(req.Reqs))}
+	if len(req.Reqs) == 0 {
+		return result, nil
+	}
+
+	// A batch can be grouped so a folder of links shows up as one card. The
+	// group directory becomes the default download path of every member task.
+	var group *TaskGroup
+	if req.Group {
+		parentPath := ""
+		if req.Opts != nil {
+			parentPath = req.Opts.Path
 		}
-		taskId, err := d.CreateDirect(ir.Req, opts.Clone())
+		group, err = d.createTaskGroup(req.GroupName, parentPath)
 		if err != nil {
 			return nil, err
 		}
-		taskIds = append(taskIds, taskId)
+		result.ParentID = group.ID
 	}
-	return taskIds, nil
+
+	for _, ir := range req.Reqs {
+		opts := ir.Opts
+		if opts == nil && req.Opts != nil {
+			opts = req.Opts.Clone()
+		} else if opts != nil {
+			opts = opts.Clone()
+		}
+		if opts == nil {
+			opts = &base.Options{}
+		}
+		if group != nil && opts.Path == "" && (req.Opts == nil || req.Opts.Path == "") {
+			opts.Path = group.Path
+		}
+
+		var taskID string
+		if ir.Rid != "" {
+			taskID, err = d.Create(ir.Rid)
+			if err == nil && group != nil {
+				d.attachTaskGroup(taskID, group.ID)
+			}
+		} else {
+			taskID, err = d.CreateDirect(ir.Req, opts)
+			if err == nil && group != nil {
+				d.attachTaskGroup(taskID, group.ID)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		result.TaskIDs = append(result.TaskIDs, taskID)
+	}
+	return result, nil
+}
+
+// attachTaskGroup links a freshly created task to its group and persists it.
+func (d *Downloader) attachTaskGroup(taskID, groupID string) {
+	task := d.GetTask(taskID)
+	if task == nil {
+		return
+	}
+	task.ParentID = groupID
+	if err := d.storage.Put(bucketTask, task.ID, task.clone()); err != nil {
+		d.Logger.Warn().Err(err).Msgf("attach task group failed, task id: %s", task.ID)
+	}
 }
 
 func (d *Downloader) Create(rrId string) (taskId string, err error) {
@@ -522,6 +617,24 @@ func (d *Downloader) Create(rrId string) (taskId string, err error) {
 		d.fetcherMapLock.Unlock()
 	}()
 	return d.doCreate(fetcher, nil)
+}
+
+// ReleaseResolve drops one cached resolve result so the client can free it
+// explicitly instead of relying on the create call. Releasing an unknown id is
+// a no-op, which keeps the endpoint idempotent.
+func (d *Downloader) ReleaseResolve(rrId string) {
+	d.fetcherMapLock.Lock()
+	fetcher, ok := d.fetcherCache[rrId]
+	delete(d.fetcherCache, rrId)
+	d.fetcherMapLock.Unlock()
+	if !ok || fetcher == nil {
+		return
+	}
+	// Resolve holds an open session (torrent metadata, HTTP connection); close
+	// it so the memory and sockets go away right now.
+	if err := fetcher.Close(); err != nil {
+		d.Logger.Warn().Err(err).Msgf("release resolve fetcher failed: %s", rrId)
+	}
 }
 
 // Patch modifies task-specific data based on the protocol.
@@ -710,8 +823,46 @@ func (d *Downloader) Delete(filter *TaskFilter, force bool) (err error) {
 		return d.deleteAll(force)
 	}
 
+	// A filter id may name a task group instead of a task. Expand those first,
+	// otherwise "delete this batch card" selects nothing and silently no-ops.
+	groupIDs := make([]string, 0)
+	groupSeen := make(map[string]bool)
+	for _, id := range filter.IDs {
+		if _, ok := d.groups[id]; ok && !groupSeen[id] {
+			groupSeen[id] = true
+			groupIDs = append(groupIDs, id)
+		}
+	}
+	if len(groupIDs) > 0 {
+		members := make([]string, 0, len(filter.IDs))
+		for _, id := range filter.IDs {
+			if !groupSeen[id] {
+				members = append(members, id)
+			}
+		}
+		for _, task := range d.tasks {
+			if task.ParentID != "" && groupSeen[task.ParentID] {
+				members = append(members, task.ID)
+			}
+		}
+		filter = &TaskFilter{IDs: members, Statuses: filter.Statuses, NotStatuses: filter.NotStatuses}
+	}
+
 	deleteTasks := d.GetTasksByFilter(filter)
+	// Deleting a group id removes every task that belongs to it, so a batch
+	// card can be dismissed in one request.
+	selected := make(map[string]bool, len(deleteTasks))
+	for _, task := range deleteTasks {
+		selected[task.ID] = true
+	}
+	for _, task := range d.tasks {
+		if task.ParentID != "" && selected[task.ParentID] && !selected[task.ID] {
+			selected[task.ID] = true
+			deleteTasks = append(deleteTasks, task)
+		}
+	}
 	if len(deleteTasks) == 0 {
+		d.cleanupTaskGroups(groupIDs, force)
 		return
 	}
 
@@ -720,6 +871,16 @@ func (d *Downloader) Delete(filter *TaskFilter, force bool) (err error) {
 	for _, task := range deleteTasks {
 		deleteIds = append(deleteIds, task.ID)
 		deleteTasksPtr = append(deleteTasksPtr, task)
+		if task.ParentID != "" && selected[task.ParentID] && !groupSeen[task.ParentID] {
+			groupSeen[task.ParentID] = true
+			groupIDs = append(groupIDs, task.ParentID)
+		}
+	}
+	for id := range selected {
+		if _, ok := d.groups[id]; ok && !groupSeen[id] {
+			groupSeen[id] = true
+			groupIDs = append(groupIDs, id)
+		}
 	}
 	func() {
 		d.lock.Lock()
@@ -748,12 +909,14 @@ func (d *Downloader) Delete(filter *TaskFilter, force bool) (err error) {
 		}
 	}
 
+	d.cleanupTaskGroups(groupIDs, force)
 	d.notifyRunning()
 	return
 }
 
 func (d *Downloader) deleteAll(force bool) (err error) {
 	var deleteTasksTemp []*Task
+	var groupIDs []string
 	func() {
 		d.lock.Lock()
 		defer d.lock.Unlock()
@@ -763,6 +926,9 @@ func (d *Downloader) deleteAll(force bool) (err error) {
 		}
 		d.tasks = make([]*Task, 0)
 		d.waitTasks = make([]*Task, 0)
+		for id := range d.groups {
+			groupIDs = append(groupIDs, id)
+		}
 	}()
 
 	for _, task := range deleteTasksTemp {
@@ -770,6 +936,7 @@ func (d *Downloader) deleteAll(force bool) (err error) {
 			return
 		}
 	}
+	d.cleanupTaskGroups(groupIDs, force)
 	return
 }
 
@@ -778,7 +945,15 @@ func (d *Downloader) Stats(id string) (sr any, err error) {
 	if task == nil {
 		return sr, ErrTaskNotFound
 	}
+	if task.statsLock == nil {
+		initTask(task)
+	}
 	if task.fetcher == nil {
+		// A stopped task keeps its last durable snapshot, which is enough for
+		// the details panel and avoids rebuilding a whole fetcher.
+		if cached := d.loadTaskStats(task); cached != nil && cached.Snapshot != nil {
+			return cached, nil
+		}
 		err = func() error {
 			task.statusLock.Lock()
 			defer task.statusLock.Unlock()
@@ -789,7 +964,10 @@ func (d *Downloader) Stats(id string) (sr any, err error) {
 			return
 		}
 	}
-	sr = task.fetcher.Stats()
+	if err = d.captureTaskStats(task, true, false); err != nil {
+		return
+	}
+	sr = d.loadTaskStats(task)
 	return
 }
 
@@ -799,6 +977,9 @@ func (d *Downloader) doDelete(task *Task, force bool) (err error) {
 			return err
 		}
 		if err := d.storage.Delete(bucketSave, task.ID); err != nil {
+			return err
+		}
+		if err := d.storage.Delete(bucketTaskStats, task.ID); err != nil {
 			return err
 		}
 
@@ -979,8 +1160,80 @@ func (d *Downloader) GetConfig() (*base.DownloaderStoreConfig, error) {
 }
 
 func (d *Downloader) PutConfig(v *base.DownloaderStoreConfig) error {
+	d.normalizeProtocolConfigs(v)
 	d.cfg.DownloaderStoreConfig = v
 	return d.storage.Put(bucketConfig, "config", v)
+}
+
+// normalizeProtocolConfigs lets each protocol validate its own settings and
+// keeps the backend-owned "state" section (tracker sources, subscription
+// results, ...) when a client submits a config that omits it. A plain
+// PUT /api/v1/config is a full replacement, so without this every save from
+// the panel would drop the tracker subscriptions that the backend fetched.
+func (d *Downloader) normalizeProtocolConfigs(v *base.DownloaderStoreConfig) {
+	if v == nil || len(d.cfg.FetchManagers) == 0 {
+		return
+	}
+	if v.ProtocolConfig == nil {
+		v.ProtocolConfig = make(map[string]any)
+	}
+	for _, fm := range d.cfg.FetchManagers {
+		normalizer, ok := fm.(fetcher.ConfigNormalizer)
+		if !ok {
+			continue
+		}
+		name := fm.Name()
+		incoming, ok := v.ProtocolConfig[name]
+		if !ok {
+			continue
+		}
+		raw, err := json.Marshal(incoming)
+		if err != nil {
+			continue
+		}
+		raw = d.mergeProtocolState(name, raw)
+		normalized, err := normalizer.NormalizeConfig(raw)
+		if err != nil {
+			d.Logger.Warn().Err(err).Msgf("normalize protocol config failed, protocol: %s", name)
+			continue
+		}
+		v.ProtocolConfig[name] = normalized
+	}
+}
+
+// mergeProtocolState copies the previously stored state section into raw when
+// the incoming payload has none.
+func (d *Downloader) mergeProtocolState(name string, raw json.RawMessage) json.RawMessage {
+	if d.cfg.DownloaderStoreConfig == nil || d.cfg.DownloaderStoreConfig.ProtocolConfig == nil {
+		return raw
+	}
+	stored, ok := d.cfg.DownloaderStoreConfig.ProtocolConfig[name]
+	if !ok || stored == nil {
+		return raw
+	}
+	var incoming map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &incoming); err != nil {
+		return raw
+	}
+	if _, has := incoming["state"]; has {
+		return raw
+	}
+	storedRaw, err := json.Marshal(stored)
+	if err != nil {
+		return raw
+	}
+	var storedMap map[string]json.RawMessage
+	if err := json.Unmarshal(storedRaw, &storedMap); err != nil {
+		return raw
+	}
+	if state, has := storedMap["state"]; has {
+		incoming["state"] = state
+	}
+	merged, err := json.Marshal(incoming)
+	if err != nil {
+		return raw
+	}
+	return merged
 }
 
 func (d *Downloader) getProtocolConfig(name string, v any) bool {
@@ -1926,6 +2179,7 @@ func initTask(task *Task) {
 
 	task.statusLock = &sync.Mutex{}
 	task.lock = &sync.Mutex{}
+	task.statsLock = &sync.Mutex{}
 	task.speedArr = make([]int64, 0)
 	task.uploadSpeedArr = make([]int64, 0)
 }

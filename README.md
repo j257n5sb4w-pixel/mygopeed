@@ -7,8 +7,16 @@
   解压完成后延迟删压缩包、BT 删除时的空指针保护、做种自动清理（`seedAutoRemove`）、
   启动后自动续传（`resumeOnStart`）、代理只作用于 HTTP（`proxy.mode` = `off`/`all`/`partial` + `keywords`）、
   以及**移除 ed2k 协议**（FetcherManager 只留 http/bt）。
-  完整 diff（17 个文件：8 改 5 增 4 删）见 [gopeed-patched/local-patches.patch](gopeed-patched/local-patches.patch)，
+  完整 diff（43 个文件：22 增 17 改 4 删）见 [gopeed-patched/local-patches.patch](gopeed-patched/local-patches.patch)，
   细节见 [gopeed-patched/README.md](gopeed-patched/README.md)。
+
+  在此之上还**从官方 2.0 回移了 7 项能力**（外壳仍是 1.9.3，不是升级到 2.0）：
+  `GET /api/v1/tasks/{id}/status` 轻量状态、`DELETE /api/v1/resolve/{id}` 显式释放 rid、
+  任务组 `TaskGroup`（`parentId` + `POST /tasks/batch` 返回 `{taskIds, parentId?}`）、
+  BT 统计拆分 `StatsSnapshot`（含 `pieceMap` 位图）+ `StatsRuntime`（含 `connectedLeechers` / `peers[]`）、
+  DHT/PEX 开关与 Tracker 订阅后端化（`trackerSubscribeUrls` / `customTrackers` / `autoUpdateTrackers`）、
+  校验和 `ChecksumOption`、GitHub 镜像候选与协议后台任务触发。
+  细节与踩坑见 [gopeed-patched/README.md#从官方-20-回移的-7-项能力](gopeed-patched/README.md#从官方-20-回移的-7-项能力)。
 - **gopeed-web/** —— 用 [MyGo](https://github.com/egoist/mygo)（Go → WebAssembly）写的 gopeed 面板，
   编译成 `app.wasm`（`web/` 目录里带着构建好的产物），构建镜像时被 `//go:embed` 编进 gopeed 二进制，
   与 REST API 共用同一个端口，不再需要 Caddy 反代。

@@ -3,7 +3,7 @@
 服务器 `192.0.2.10` 上的 `/opt/gopeed/bin/gopeed` **不是官方原版**，是 `gd/` 目录源码编译出来的 headless 版
 （`go build ./cmd/gopeed-headless -tags nosqlite`，只开 REST、不嵌前端，`/` 返回 404，和官方 headless 行为一致）。
 
-这份源码在官方 1.9.3 基础上叠了 **9 类改动**（表格按「能被删的都删了、缺的能力都补上」排列）：
+这份源码在官方 1.9.3 基础上叠了 **9 类本地改动**，并从官方 **2.0 回移了 7 项能力**（见下文「[从官方 2.0 回移的 7 项能力](#从官方-20-回移的-7-项能力)」）。先看九类本地改动（表格按「能被删的都删了、缺的能力都补上」排列）：
 
 | 改动 | 文件 | 说明 |
 | --- | --- | --- |
@@ -17,7 +17,7 @@
 | **代理只管 HTTP**（2026-11-14） | `pkg/base/model.go`、`pkg/download/downloader.go` | `proxy.mode` = `off`/`all`/`partial` + `proxy.keywords[]`；只有 http 协议拿到代理函数，BT 永远直连；partial 模式按请求 URL 子串匹配，命中才走代理 |
 | **移除 ed2k 协议**（2026-11-14） | 删除 `internal/protocol/ed2k/`、`pkg/protocol/ed2k/`；`pkg/download/model.go`、`go.mod` | ed2k 全链路删掉（FetcherManager 只留 http/bt、goed2k 依赖移除），`ed2k://` 链接统一报 `unsupported protocol` |
 
-完整 diff 一次打全：**`local-patches.patch`**（共 **17 个文件**：8 个改动、5 个新增、4 个删除（ed2k 两个目录下的 4 个文件），2006 行；`patch -p1` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
+完整 diff 一次打全：**`local-patches.patch`**（共 **43 个文件**：**22 个新增、17 个改动、4 个删除**（ed2k 两个目录）；5452 行；`patch -p1 --remove-empty-files` 可直接打，已 dry-run + 实打后与源码树逐字节比对验证）。
 
 > **2026-11-14 合并说明**：另一个 agent 曾用「官方 1.9.3 + 做种清理」重编了一版覆盖线上，把这里的改名 / 路径映射 / 密码表 / 延迟删包全丢了。现在两边已经合并回一份源码树（就是本目录 `gd/`），线上二进制 `1.9.3-local` 同时带全部七类改动，编译命令见下。
 
@@ -203,7 +203,7 @@ bolt 数据库（`/opt/gopeed/storage/gopeed.db`）与配置文件向后兼容�
 
 ## 注意
 
-- **升级官方版本会丢这些改动**。升级前把 `local-patches.patch` 重新打到新源码上（含密码表、延迟删包、改名、路径映射、BT 删除空指针保护、做种自动清理、启动续传、代理分流、移除 ed2k 共九部分）。
+- **升级官方版本会丢这些改动**。升级前把 `local-patches.patch` 重新打到新源码上（含密码表、延迟删包、改名、路径映射、BT 删除空指针保护、做种自动清理、启动续传、代理分流、移除 ed2k 共九部分，以及从 2.0 回移的七项能力）。
 - 加密压缩包密码是**按任务**存 `opts.extra.archivePassword`，全局密码表在 `archive.passwords`，两者可以并存，任务级优先。
 - 改名是「下载完成之后」做，不是下载前。想下载前就定名得用 `opts.name`，但那会破坏后缀判断，不建议。
 - 曾经有个叫 `gopeed-extract-clean` 的外挂 Python 守护进程做解压删除，已彻底删掉（systemd 单元、`/opt/gopeed-extract-clean`、`/var/lib/gopeed-extract-clean` 全部移除）。
@@ -269,6 +269,146 @@ gopeed 加载任务时会把所有非 done/error 任务统一置为 `pause`（`S
 - `keywords` 为空 = partial 模式下谁都不走代理（不会误把所有流量塞进代理）。
 - 任务级的 `req.proxy`（`follow` / `none` / `custom`）仍然优先，语义不变。
 - 扩展安装用的 git clone 只认 `all` 模式（`ToUrl()`），`partial` 时按直连处理。
+
+## 从官方 2.0 回移的 7 项能力
+
+2026-11-29 从官方 `v2.0.0` 回移到这份 1.9.3 树上，全部已在本机实测。**不是升到 2.0**：外壳仍是 1.9.3，
+只把 2.0 里值得要的接口与数据结构拿过来，所以 `cmd/gopeed-headless`、九类本地补丁、`/api/v1/proxy` 都照旧。
+
+| # | 能力 | 端点 / 配置 | 主要文件 |
+| --- | --- | --- | --- |
+| 1 | 轻量运行状态 | `GET /api/v1/tasks/{id}/status` | `pkg/download/runtime_status.go` |
+| 2 | 显式释放 resolve | `DELETE /api/v1/resolve/{id}` | `pkg/download/downloader.go`（`ReleaseResolve`） |
+| 3 | 任务组 | `POST /api/v1/tasks/batch` 返回 `{taskIds, parentId?}`、`GET /api/v1/task-groups` | `pkg/download/task_group.go` |
+| 4 | BT 统计拆分 | `GET /api/v1/tasks/{id}/stats` 返回 `{snapshot, runtime}` | `pkg/protocol/bt/model.go`、`internal/protocol/bt/stats.go` |
+| 5 | DHT / PEX / Tracker 订阅 | `protocolConfig.bt.disableDht`、`disablePex`、`trackerSubscribeUrls`、`customTrackers`、`autoUpdateTrackers` | `internal/protocol/bt/{config,trackers}.go` |
+| 6 | 校验和 | 建任务时 `opts.extra.checksum = {algorithm, expected}` | `pkg/protocol/http/model.go`、`internal/protocol/http/fetcher.go` |
+| 7 | GitHub 镜像 / 协议任务 | `POST /api/v1/mirrors/{provider}/candidates`、`POST /api/v1/protocols/{p}/jobs/{n}/trigger`、`GET /api/v1/protocols/jobs` | `internal/githubmirror/`、`pkg/download/{mirror,protocol_jobs}.go` |
+
+### 1. `GET /api/v1/tasks/{id}/status`
+
+面板原来每 1.5 秒拉一次 `GET /api/v1/tasks`（全量 `Task` 对象，含 `meta.res.files` 全表），任务一多就是纯烧 CPU。
+新端点只回计数：
+
+```json
+{"status":"running","used":136727700,"speed":1048576,"downloaded":33554432,"total":33554432,
+ "uploadSpeed":0,"uploaded":0,"extractStatus":"","extractProgress":0,
+ "files":[{"index":0,"size":33554432,"downloaded":33554432}]}
+```
+
+- `used` 是**累计耗时**（`util.Timer`，纳秒），不是剩余时间。
+- `files` 按 `opts.selectFiles` 映射回 `res.files` 的下标，所以 `index` 不一定连续。
+- 未 resolve 完时（`meta.res == nil`）HTTP 任务用 `opts.size` 顶 `total`；BT 任务返回 0。
+
+**踩坑（已修）**：初版照抄 2.0 的 `task.lock.Lock()` → `task.statusLock.Lock()` 顺序，而 `doStart` 在持有
+`task.lock` 期间**同步**调 `fetcher.Resolve()`（磁力解析可能 30 秒以上），于是 BT 任务 resolving 期间这个端点直接卡死 6 秒超时。
+2.0 有 `runGeneration` 会话化 resolve 才敢这么加锁，本移植版没有，改成：
+
+1. 先只拿 `statusLock` 拷出 `Status` 与 `Progress` 计数（这个锁只被持有几条指令）；
+2. 已 resolve 的再 `task.lock.TryLock()`，**拿不到就返回已采样的计数**，绝不排队等；
+3. 读 `fetcher.Progress()` 包一层 `defer recover()`（anacrolix 的 `#972` 崩溃）。
+
+### 2. `DELETE /api/v1/resolve/{id}`
+
+1.9.3 的 `rid` 只能用在 `POST /api/v1/tasks`（`Create` 里 `defer delete(d.fetcherCache, rrId)`），
+resolve 完又不想建任务时，fetcher 会一直挂在 `fetcherCache` 里，直到进程重启。
+新端点显式释放：从 `fetcherCache` 摘掉并 `fetcher.Close()`。**未知 / 重复 id 一律 200 + `data:null`**（幂等）。
+
+### 3. 任务组 `TaskGroup`
+
+```json
+POST /api/v1/tasks/batch
+{"reqs":[{"req":{"url":"..."}},{"req":{"url":"..."}}],"group":true,"groupName":"我的合集","opts":{"path":""}}
+→ {"code":0,"data":{"taskIds":["...","..."],"parentId":"KYQ_odHabQB_uPSCNcuRb"}}
+```
+
+- `Task` 加 `parentId`；`TaskGroup{id,name,path,createdAt}` 单独存 `task_group` bucket。
+- 建组时在 `parentPath` 下 `MkdirAll(组名)`，重名自动加 `(1)`、`(2)`…（最多试 1000 次）；`group:true` 且 `opts.path` 为空时，任务直接落进组目录。
+- `DELETE /api/v1/tasks?id=<parentId>&force=true` **删组连同成员任务**；`force=true` 时连组目录一起删。
+- `GET /api/v1/task-groups` 由 REST 层按 `task.parentId` 现算 `taskIds`（空组不返回）。
+- **兼容性**：`data` 从原来的 `["id1","id2"]` 变成 `{"taskIds":[...],"parentId":"..."}`。旧客户端解数组会失败 —— 面板已同步改。
+- **踩坑（已修）**：`Delete` 原来先 `GetTasksByFilter(filter)` 按**任务 id** 匹配，组 id 不是任何任务 id，
+  `deleteTasks` 为空就 `return` 了，后面「按 ParentID 扩展同组」根本跑不到，表现为**删组静默 200 却什么都没删**。
+  现在开头先把 `filter.ids` 里的组 id 摘出来、把成员任务 id 补进去，再走原逻辑。
+
+### 4. BT 统计拆成 `snapshot` + `runtime`
+
+`GET /api/v1/tasks/{id}/stats` 的 `data` 从扁平结构改成两层：
+
+```json
+{"snapshot":{"seedBytes":0,"seedRatio":0,"seedTime":0,
+             "pieceMap":{"encoding":"bitset-v1","pieceCount":1234,"pieceSize":262144,
+                         "completedPieces":900,"data":"<base64>"}},
+ "runtime":{"totalPeers":40,"activePeers":12,"connectedSeeders":3,"connectedLeechers":9,
+            "peers":[{"address":"1.2.3.4:51413","client":"qBittorrent 4.6","downloadSpeed":524288,
+                      "uploadSpeed":0,"pieceCount":900,"completion":0.73,"relevance":0.81,
+                      "source":"dht","transport":"utp"}]}}
+```
+
+- `snapshot` = 停了也有意义的数据（做种量、分享率、分块位图），落 `task_stats` bucket 持久化；
+  `runtime` = 只在跑着时有效的遥测（节点、当前速度），只放内存。
+- `pieceMap` 是 `bitset-v1`：一字节 8 个 piece、**LSB 优先**、置位 = 本地已完成且校验通过。
+- **`snapshot` 可能是 `null`**：anacrolix 恢复存储/校验分块期间 `PieceStateRuns()` 的 `Ok` 为 false，
+  这时宁可回 `null` 让上层保留上一次可信位图，也不能拿一张全空位图覆盖掉。
+- 面板还没调 `done` 任务时不拉 `/stats`，所以**已完成的 BT 任务详情页**读的是持久化快照，重启后仍在。
+- `connectedLeechers = activePeers - connectedSeeders`（anacrolix 不直接给这个数）。
+
+### 5. DHT / PEX 开关 + Tracker 订阅后端化
+
+```json
+"protocolConfig": {"bt": {
+  "listenPort": 0, "seedKeep": false, "seedRatio": 1, "seedTime": 7200,
+  "trackerSubscribeUrls": ["https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt", "..."],
+  "customTrackers": ["udp://tracker.example.com:80/announce"],
+  "autoUpdateTrackers": true,
+  "disableDht": false,
+  "disablePex": false,
+  "state": { "trackerSources": {...}, "trackerSubscriptionStatuses": {...}, "lastTrackerUpdateTime": "..." }
+}}
+```
+
+- **`trackers` 字段没了**，拆成 `trackerSubscribeUrls`（后端定时拉）+ `customTrackers`（手填）。
+  1.x 的老配置在 `NormalizeConfig` 里自动迁移：读到 `trackers` 且 `customTrackers` 为空就搬过去，**不丢用户配置**。
+- 默认 11 个订阅源（ngosang 8 个 + XIU2 3 个），每源上限 2 MiB、最多 64 个源、单个列表最多 2 万条 tracker。
+- 后台 job `bt/update-trackers`，`Every: 24h`、`Timeout: 90s`，并发度 4。**只有 `autoUpdateTrackers: true` 时定时任务才跑**，
+  手动 `POST /api/v1/protocols/bt/jobs/update-trackers/trigger` 无视这个开关（`source=manual`）。
+- 订阅结果缓存在 `state.trackerSources`，`state` 由后端维护；`PUT /api/v1/config` 是整份替换，
+  所以 `PutConfig` 里加了 `mergeProtocolState`，把旧 `state` 塞回入参，**面板存设置不会清掉订阅缓存**。
+- `disableDht` / `disablePex` 映射到 anacrolix 的 `cfg.NoDHT` / `cfg.DisablePEX`，**改完要重启进程才生效**（客户端是全局单例）。
+
+### 6. 校验和 `ChecksumOption`
+
+建任务时给 `opts.extra.checksum`，下载完成后按文件算一遍，不匹配就把任务判 `error`：
+
+```json
+{"req":{"url":"https://example.com/a.iso"},"opts":{"extra":{"checksum":{"algorithm":"sha256","expected":"8e4b9e97..."}}}}
+```
+
+- 算法 `md5`(32) / `sha1`(40，也接受 `sha-1`) / `sha256`(64，也接受 `sha-256`)，`expected` 必须是 hex。
+  非法算法/长度/非 hex 在 **resolve 阶段**就报错（`ChecksumOption.Validate()`），不会先下 32 MB 再告诉你写错了。
+- 校验失败 → `checksum mismatch: expected X, got Y`，任务 `error` 并置 `checksumFailed`；
+  下次重试会**清空文件重新全量下载**（不能只重传未完成的连接 —— `Completed` 只代表下载循环跑完了，不代表字节对）。
+- 注意只对**单文件** HTTP 任务生效（`SingleFilepath()`），多文件/种子任务不校验。
+
+### 7. GitHub 镜像 + 协议任务触发
+
+```json
+POST /api/v1/mirrors/github/candidates  {"url":"https://github.com/o/r/releases/download/v1/a.zip"}
+→ {"code":0,"data":{"urls":["<官方原链>","https://fastgit.cc/<原链>","https://gh-proxy.com/<原链>","https://ghfast.top/<原链>"]}}
+
+GET  /api/v1/protocols/jobs
+→ [{"protocol":"bt","name":"update-trackers","every":86400,"timeout":90,"lastSuccess":"...","failures":0}]
+
+POST /api/v1/protocols/bt/jobs/update-trackers/trigger   （同步等任务跑完，最长 90 秒）
+```
+
+- 候选列表**官方 URL 永远第一个**；只对 `github.com` 与 `raw.githubusercontent.com` 生效；
+  `jsdelivr` 只用于 raw 单文件（重写成 `mirror/owner/repo@ref/path`），release 下载走 `ghProxy` 拼接；
+  GitHub **API** 地址永不镜像。
+- 配置落 `githubMirror: {enabled, mirrors:[{type,url,isBuiltIn,isDeleted}]}`，4 个内置源，最多 32 个。
+- 协议 job 失败退避 `1min × 2^(failures-1)`，上限 64 分钟；状态存 `protocol_jobs` bucket。
+- **面板注意**：这个 trigger 端点后端是**同步**的，`client.go` 里走的是 `c.slow`（120 秒超时），
+  走默认的 20 秒 `c.http` 必然 `context deadline exceeded`（真踩过）。
 
 ## 面板对应位置
 

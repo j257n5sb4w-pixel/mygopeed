@@ -120,6 +120,9 @@ type Options struct {
 	SelectFiles []int `json:"selectFiles"`
 	// Extra info for specific fetcher
 	Extra any `json:"extra"`
+	// Size is the size of the resource when it is already known before the
+	// task is resolved, so the runtime status can report a total earlier.
+	Size int64 `json:"size,omitempty"`
 	// Rename is the name the download result gets once the download is done.
 	//
 	// It is a bare file name (no directory separator). For a single file task the
@@ -176,9 +179,14 @@ func ParseOptExtra[E any](opts *Options) error {
 type CreateTaskBatch struct {
 	Reqs []*CreateTaskBatchItem `json:"reqs"`
 	Opts *Options               `json:"opts"`
+	// Group bundles every created task into one task group card, so a batch
+	// link dump shows up as a single entry instead of dozens of rows.
+	Group     bool   `json:"group"`
+	GroupName string `json:"groupName"`
 }
 
 type CreateTaskBatchItem struct {
+	Rid  string   `json:"rid,omitempty"`
 	Req  *Request `json:"req"`
 	Opts *Options `json:"opts"`
 }
@@ -200,6 +208,7 @@ type DownloaderStoreConfig struct {
 	PathMappings               []PathMapping          `json:"pathMappings"`               // PathMappings rewrites incoming download directories to real on-disk directories
 	SeedAutoRemove             *SeedAutoRemoveConfig  `json:"seedAutoRemove"`             // SeedAutoRemove drops finished BT tasks that have seeded enough
 	ResumeOnStart              *bool                  `json:"resumeOnStart"`              // ResumeOnStart continues unfinished tasks after a restart
+	GithubMirror               *GithubMirrorConfig    `json:"githubMirror"`               // GithubMirror rewrites GitHub URLs through mirrors
 }
 
 // SeedAutoRemoveConfig drops a finished BT task from the list once it has
@@ -280,6 +289,9 @@ func (cfg *DownloaderStoreConfig) Init() *DownloaderStoreConfig {
 		def := true
 		cfg.ResumeOnStart = &def
 	}
+	if cfg.GithubMirror == nil {
+		cfg.GithubMirror = DefaultGithubMirrorConfig()
+	}
 	return cfg
 }
 
@@ -353,6 +365,9 @@ func (cfg *DownloaderStoreConfig) Merge(beforeCfg *DownloaderStoreConfig) *Downl
 	}
 	if cfg.PathMappings == nil {
 		cfg.PathMappings = beforeCfg.PathMappings
+	}
+	if cfg.GithubMirror == nil {
+		cfg.GithubMirror = beforeCfg.GithubMirror
 	}
 	return cfg
 }
